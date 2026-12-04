@@ -199,7 +199,7 @@ The device token secret in the manual route is **random**: the server mints 32 r
 ```
 canonical query : see 6.4
 aad = lp("rep1") ‖ lp(store_id) ‖ lp(device_id) ‖ lp(key_id) ‖ lp(rid) ‖ lp(SHA-256(canonical query))
-reply = { enc:1, kid:key_id, n:b64u(nonce 12), ct:b64u( AES-256-GCM(K_dev, nonce, UTF8(JSON.stringify({ result:{ …, generated_at } })), aad) ) }   // ciphertext ‖ tag
+reply = { enc:1, kid:key_id, n:b64u(nonce 12), ct:b64u( AES-256-GCM(K_dev, nonce, UTF8(JSON.stringify({ result:{ …, meta:{ generated_at } } })), aad) ) }   // ciphertext ‖ tag
 ```
 
 The POS must use the `query` and `rid` it received, the `device_id` it received, and the key it holds for that device; if it holds none it replies with an error (for example `no_key`, 404).
@@ -218,7 +218,7 @@ The POS receives `query` as a JSON object (strings; `limit` as a number) and has
 
 1. Make `rid` (16 random bytes, b64u). Send `GET …/live/report?<query>` with `X-Flo-Rid`.
 2. On `200`: require `enc == 1` and `kid == key_id` stored at pairing. Build `aad` (6.3) from **your own** `store_id`, `device_id`, `key_id`, `rid` and query, and AES-GCM-decrypt. Any failure (wrong rid, query, device, store, key or a flipped byte) means reject.
-3. Parse the plaintext; require `result.generated_at` within the last 5 minutes. Then run the existing report-contract validation.
+3. Parse the plaintext; require `result.meta.generated_at` within the last 5 minutes. Then run the existing report-contract validation.
 4. On `401` (either code) purge the token and `K_dev`.
 
 ## 8. Server URL and custom hosts

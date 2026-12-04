@@ -174,7 +174,7 @@ export async function decryptReport(
   const aad = await reportAad(ctx.storeId, ctx.deviceId, ctx.keyId, ctx.rid, ctx.query);
   const plain = await open(key, fromB64u(reply.n), fromB64u(reply.ct), aad);
   const body = JSON.parse(new TextDecoder().decode(plain));
-  const generatedAt = Date.parse(body?.result?.generated_at);
+  const generatedAt = Date.parse(body?.result?.meta?.generated_at);
   if (!Number.isFinite(generatedAt)) throw new Error("missing generated_at");
   if ((ctx.now ?? Date.now()) - generatedAt > MAX_REPORT_AGE_MS) throw new Error("report too old");
   return body;

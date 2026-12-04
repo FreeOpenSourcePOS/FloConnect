@@ -137,7 +137,7 @@ export class TestPos {
           }
           try {
             const req = this.tamper ? this.tamper({ ...p }) : { ...p };
-            return this.reply(m.id, await this.crypto.encryptReport(req, { ...(this.result as object), generated_at: this.generatedAt() }));
+            return this.reply(m.id, await this.crypto.encryptReport(req, { ...(this.result as object), meta: { generated_at: this.generatedAt() } }));
           } catch {
             return this.replyError(m.id, "no_key", 404);
           }

@@ -105,7 +105,7 @@ function fakeResult(query) {
   return {
     report_contract_version: 1,
     basis: "daily-sales-export",
-    generated_at: new Date().toISOString(),
+    meta: { generated_at: new Date().toISOString() },
     view: query.view,
     total: 1234.5,
     orders: 42,
