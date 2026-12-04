@@ -25,7 +25,7 @@ import {
 } from "../shared/protocol.ts";
 import { CODE_ALPHABET, isB64uLen, isPubkeyB64u } from "../shared/transcript.ts";
 import { randomBase64Url, randomHex, safeEqual, sha256Hex } from "./crypto.ts";
-import { intVar, type Env } from "./env.ts";
+import { intVar, PRODUCT_NAMES, type Env } from "./env.ts";
 import { apiError, errorResponse } from "./http.ts";
 
 /** Kept on each socket across hibernation. */
@@ -92,11 +92,6 @@ const RESERVED_RELAY_ERRORS = new Set([
   "app_update_required",
   "pos_update_required",
 ]);
-const PRODUCT_NAMES: Record<string, string> = {
-  flocafe: "FloCafe",
-  floretail: "FloRetail",
-  flosalon: "FloSalon",
-};
 
 const unavailable = () => apiError("pair_unavailable", "This code is not valid. Ask for a new one.", 404);
 const offline = () => apiError("store_offline", "Store is offline", 503);
@@ -130,6 +125,7 @@ export class StoreRoom extends DurableObject<Env> {
   private deviceHits = new Map<string, { start: number; n: number }>();
   private storeHits = { start: 0, n: 0 };
   private pairOpenSeq = 0;
+  private deadSockets = new WeakSet<WebSocket>();
   /** Per-socket request budget, in memory only (no storage writes on the hot path). Resets if the object is evicted. */
   private sockHits = new WeakMap<WebSocket, { start: number; n: number; tokens: number; refillAt: number }>();
 
@@ -422,7 +418,8 @@ export class StoreRoom extends DurableObject<Env> {
 
     const r = await this.sendRequest("pair.reveal", { attempt_id: a.attemptId, pka: a.pka, na: a.na });
     const cur = this.getAttempt();
-    if (this.isBlocked() || !cur || cur.attempt_id !== a.attemptId || cur.state !== "revealing" || cur.deadline <= Date.now()) {
+    if (!cur || cur.attempt_id !== a.attemptId || cur.state !== "revealing") return unavailable();
+    if (this.isBlocked() || cur.deadline <= Date.now()) {
       this.endActiveAttempt();
       return unavailable();
     }
@@ -472,9 +469,10 @@ export class StoreRoom extends DurableObject<Env> {
   }
 
   private async matchAttempt(attemptId: string, secret: string): Promise<AttemptRow | null> {
+    const secretHash = await sha256Hex(secret);
     const a = this.getAttempt();
     if (!a || a.attempt_id !== attemptId || (a.deadline <= Date.now() && ACTIVE_STATES.includes(a.state))) return null;
-    return safeEqual(await sha256Hex(secret), a.secret_hash) ? a : null;
+    return safeEqual(secretHash, a.secret_hash) ? a : null;
   }
 
   private transportError(e: ErrorBody): ApiResult {
@@ -637,8 +635,9 @@ export class StoreRoom extends DurableObject<Env> {
     const t = parseDeviceToken(token);
     const deny = () => apiError("unauthorized", "Invalid token", 401);
     if (!t || t.storeId !== this.storeId) return deny();
+    const secretHash = await sha256Hex(t.secret);
     const d = this.getDevice(t.deviceId);
-    if (!d || !safeEqual(await sha256Hex(t.secret), d.token_hash)) return deny();
+    if (!d || !safeEqual(secretHash, d.token_hash)) return deny();
     if (this.isBlocked()) return apiError("store_blocked", "This store is blocked", 403);
     if (d.revoked_at) return apiError("device_revoked", "This device was removed", 401);
     const day = new Date().toISOString().slice(0, 10);
@@ -758,7 +757,7 @@ export class StoreRoom extends DurableObject<Env> {
 
     const req = frame.req;
     const state = ws.deserializeAttachment() as SocketState | null;
-    if (!state || state.dead) return;
+    if (!state || this.isSocketDead(ws)) return;
     // `hello` is accepted once per socket (a reconnect is a new socket); the rest is a request budget.
     if ((req.type === "hello" && state.hello) || this.overBudget(ws, req.type)) return this.banStore(ws);
     if (req.type === "hello") {
@@ -812,21 +811,10 @@ export class StoreRoom extends DurableObject<Env> {
     this.drop(ws, CloseCode.TooManyRequests, "too many requests");
   }
 
-  /** A socket that was already replaced or dropped must not end an attempt that belongs to the live one. */
-  private endAttemptIfLive(ws: WebSocket): void {
-    let live = false;
-    try {
-      const state = ws.deserializeAttachment() as SocketState | null;
-      live = !!state && !state.dead;
-    } catch {
-      // unreadable attachment: treat as not live
-    }
-    if (live) this.endActiveAttempt();
-  }
-
   override async webSocketClose(ws: WebSocket, code: number): Promise<void> {
+    const wasLive = this.markSocketDead(ws);
     this.failPendingFor(ws);
-    this.endAttemptIfLive(ws);
+    if (wasLive) this.endActiveAttempt();
     try {
       // Echo a valid close code. 1005/1006 and out-of-range values cannot be sent.
       ws.close(code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 ? code : 1000);
@@ -836,8 +824,9 @@ export class StoreRoom extends DurableObject<Env> {
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {
+    const wasLive = this.markSocketDead(ws);
     this.failPendingFor(ws);
-    this.endAttemptIfLive(ws);
+    if (wasLive) this.endActiveAttempt();
   }
 
   // ---- POS requests handled here ----
@@ -966,7 +955,7 @@ export class StoreRoom extends DurableObject<Env> {
     const minProto = intVar(this.env.MIN_POS_PROTO, 1);
     if (proto < minProto) {
       const product = this.getMeta("product") ?? "flocafe";
-      const appName = PRODUCT_NAMES[product] ?? "FloCafe";
+      const appName = PRODUCT_NAMES.get(product) ?? "FloCafe";
       // Tell the POS why, then close. The POS must stop reconnecting for an hour.
       this.safeSend(
         ws,
@@ -1027,7 +1016,29 @@ export class StoreRoom extends DurableObject<Env> {
     }
   }
 
+  private markSocketDead(ws: WebSocket): boolean {
+    const alreadyDead = this.deadSockets.has(ws);
+    this.deadSockets.add(ws);
+    let state: SocketState | null = null;
+    try {
+      state = ws.deserializeAttachment() as SocketState | null;
+    } catch {
+      return false;
+    }
+    const wasLive = !alreadyDead && !!state && !state.dead;
+    if (state && !state.dead) {
+      try {
+        ws.serializeAttachment({ ...state, dead: true } satisfies SocketState);
+      } catch {
+        // closing socket may reject serializeAttachment
+      }
+    }
+    return wasLive;
+  }
+
   private isSocketDead(ws: WebSocket): boolean {
+    if (this.deadSockets.has(ws)) return true;
+    if (typeof ws.readyState === "number" && ws.readyState !== 1) return true;
     try {
       const state = ws.deserializeAttachment() as SocketState | null;
       return !state || state.dead;
@@ -1058,24 +1069,23 @@ export class StoreRoom extends DurableObject<Env> {
 
   /** Marks a socket dead (so it stops counting as online at once) and closes it. */
   private drop(ws: WebSocket, code: number, reason: string): void {
-    const wasDead = this.isSocketDead(ws);
+    const wasLive = this.markSocketDead(ws);
     try {
-      const state = ws.deserializeAttachment() as SocketState | null;
-      if (state && !state.dead) ws.serializeAttachment({ ...state, dead: true } satisfies SocketState);
       ws.close(code, reason);
     } catch {
       // already closed
     }
     this.failPendingFor(ws);
-    if (!wasDead) this.endActiveAttempt();
+    if (wasLive) this.endActiveAttempt();
   }
 
   private liveSocket(): WebSocket | null {
     const now = Date.now();
     const window = intVar(this.env.OFFLINE_AFTER_MS, 75_000);
     for (const ws of this.ctx.getWebSockets()) {
+      if (this.isSocketDead(ws)) continue;
       const state = ws.deserializeAttachment() as SocketState | null;
-      if (!state?.hello || state.dead) continue;
+      if (!state?.hello) continue;
       const pong = this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0;
       if (now - Math.max(pong, state.connected_at) <= window) return ws;
     }

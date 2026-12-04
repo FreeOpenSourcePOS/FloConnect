@@ -28,7 +28,7 @@ RevFlo (Capacitor) ──HTTPS──► Worker "connect.flo.best" ──► Stor
 - **StoreRoom DO** (name = signed `store_id`): the only stateful component. It holds the POS socket (hibernation API), device tokens and revocation, pairing secrets, the cached store profile, per-store throttles, and pending request promises.
 - **D1:** a small directory only (section 6). It is never read on the report path.
 - **Static assets:** a tiny landing/status page. **R2:** unused in v1 (online-ordering images later).
-- Repo layout: `src/worker.ts`, `src/store-room.ts`, `shared/protocol.ts` (published to POS and RevFlo as a copied file or a package), `migrations/`, `wrangler.toml`, tests with vitest and `@cloudflare/vitest-pool-workers`.
+- Repo layout: `src/worker.ts`, `src/store-room.ts`, `shared/protocol.ts` (published to POS and RevFlo as a copied file or a package), `migrations/`, `wrangler.toml`, tests with vitest and `@cloudflare/vitest-plugin`.
 
 ## 3. Wire protocol
 
@@ -40,7 +40,7 @@ RevFlo (Capacitor) ──HTTPS──► Worker "connect.flo.best" ──► Stor
 
 | Direction | Type | Payload / reply |
 | --- | --- | --- |
-| POS→DO | `hello` | `{ proto, app, app_version, report_contract:[1], profile:{ name, currency, symbol, locale, timezone, business_day_start } }` → `{ server_time, min_proto }` |
+| POS→DO | `hello` | `{ proto, app, app_version, report_contract:[1], profile:{ name, currency, symbol, locale, timezone, business_day_start } }` → `{ server_time, min_proto, devices:[...] }` |
 | POS→DO | `pair.open` | `{ revoke_all?:bool, wrapped_key, key_id }` → `{ code, qr, expires_at }` (QR and 8-character code, section 5). Replaces any open session. |
 | DO→POS | `pair.claim` | `{ attempt_id, device_id, device_name, platform }` → `{ commit }` (POS makes its ephemeral key and nonce; section 5) |
 | DO→POS | `pair.reveal` | `{ attempt_id, pka, na }` → `{ pkb, nb }` (accepted once per attempt; POS then shows the 6-digit number with Approve / Reject) |

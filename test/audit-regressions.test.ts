@@ -1,6 +1,6 @@
 import { evictDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import worker, { normalizeIpKey } from "../src/worker.ts";
 import { call, connectPos, doSql, enroll, expireAttempt, freshIp, HELLO, inDo, inOneMinute, sendHello, sleep, stubFor } from "./helpers.ts";
 import { Phone, TestPos } from "./ref/harness.ts";
@@ -347,6 +347,146 @@ describe("audit regressions: security, blocking, socket lifecycle & hygiene (H5,
     await doSql(pos.storeId, "UPDATE devices SET revoked_at = 1 WHERE device_id = ?", paired.deviceId);
     await pos.rpc("devices.list", {});
     expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM devices")).toEqual([{ n: 0 }]);
+    pos.close();
+  });
+
+  it("stale reveal reply does not destroy a newer pairing attempt", async () => {
+    const pos = await TestPos.start();
+    const s1 = await pos.openPairing();
+    const phoneA = new Phone();
+    const claimARes = await phoneA.post("/pairing/claim", { code: s1.code, ...phoneA.ident() });
+    expect(claimARes.status).toBe(200);
+    const claimA: any = await claimARes.json();
+
+    let revealArrived!: () => void;
+    const arrived = new Promise<void>((r) => (revealArrived = r));
+    let releaseReveal!: () => void;
+    const release = new Promise<void>((r) => (releaseReveal = r));
+    const origOnReveal = pos.crypto.onReveal.bind(pos.crypto);
+    pos.crypto.onReveal = async (attemptId, pka, na) => {
+      if (attemptId === claimA.attempt_id) {
+        revealArrived();
+        await release;
+      }
+      return origOnReveal(attemptId, pka, na);
+    };
+
+    const revealA = phoneA.post("/pairing/reveal", {
+      attempt_id: claimA.attempt_id,
+      attempt_secret: claimA.attempt_secret,
+      pka: "B" + "A".repeat(86),
+      na: "A".repeat(22),
+    });
+    await arrived;
+
+    const s2 = await pos.openPairing();
+    const phoneB = new Phone();
+    const claimBRes = await phoneB.post("/pairing/claim", { code: s2.code, ...phoneB.ident() });
+    expect(claimBRes.status).toBe(200);
+    const claimB: any = await claimBRes.json();
+
+    releaseReveal();
+    expect((await revealA).status).toBe(404);
+
+    const rows = await doSql(pos.storeId, "SELECT attempt_id, state FROM attempt");
+    expect(rows).toEqual([{ attempt_id: claimB.attempt_id, state: "claimed" }]);
+
+    const revealB = await phoneB.post("/pairing/reveal", {
+      attempt_id: claimB.attempt_id,
+      attempt_secret: claimB.attempt_secret,
+      pka: "B" + "A".repeat(86),
+      na: "A".repeat(22),
+    });
+    expect(revealB.status).toBe(200);
+    pos.close();
+  });
+
+  it("storesRoute rejects Object.prototype keys with 404 instead of 405", async () => {
+    const pos = await TestPos.start();
+    const { qr } = await pos.openPairing();
+    const phone = new Phone();
+    const paired = await phone.pairByQr(qr);
+    for (const key of ["toString", "constructor", "valueOf", "hasOwnProperty"]) {
+      const res = await phone.api(`/stores/${paired.storeId}/${key}`, {}, paired.token);
+      expect(res.status, key).toBe(404);
+      expect(res.headers.get("Allow"), key).toBeNull();
+    }
+    pos.close();
+  });
+
+  it("webSocketClose during pair.open aborts without revoking devices, and late close after webSocketError keeps a newer socket's attempt", async () => {
+    const pos = await TestPos.start();
+    const { qr } = await pos.openPairing();
+    const phone = new Phone();
+    const paired = await phone.pairByQr(qr);
+    const q = await pos.crypto.openQr();
+
+    const openReply = await inDo(pos.storeId, async (instance) => {
+      const ws = (instance.ctx.getWebSockets() as WebSocket[])[0]!;
+      const p = instance.onPairOpen(ws, "open-race", { wrapped_key: q.wrappedKey, key_id: q.keyId, revoke_all: true });
+      await instance.webSocketClose(ws, 1000);
+      return p;
+    });
+    expect(openReply.ok).toBe(false);
+    expect(openReply.error.code).toBe("pair_unavailable");
+    expect((await phone.summary(paired)).status).toBe(200);
+    expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM pairing")).toEqual([{ n: 0 }]);
+
+    pos.close();
+    await sleep(450);
+    await pos.connect();
+    const s1 = await pos.openPairing();
+    await new Phone().startManual(s1.code);
+
+    let ws1!: WebSocket;
+    await inDo(pos.storeId, async (instance) => {
+      ws1 = (instance.ctx.getWebSockets() as WebSocket[])[0]!;
+      await instance.webSocketError(ws1);
+      expect(instance.isSocketDead(ws1)).toBe(true);
+    });
+    expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM attempt")).toEqual([{ n: 0 }]);
+
+    pos.close();
+    await sleep(450);
+    await pos.connect();
+    const s2 = await pos.openPairing();
+    const m2 = await new Phone().startManual(s2.code);
+    await inDo(pos.storeId, async (instance) => {
+      await instance.webSocketClose(ws1, 1006);
+    });
+    const rows = await doSql(pos.storeId, "SELECT attempt_id FROM attempt");
+    expect(rows).toEqual([{ attempt_id: m2.claim.attempt_id }]);
+    pos.close();
+  });
+
+  it("device.revoke racing with authDevice sha256Hex rejects with 401 device_revoked without updating last_used_day", async () => {
+    const pos = await TestPos.start();
+    const { qr } = await pos.openPairing();
+    const paired = await new Phone().pairByQr(qr);
+
+    const res = await inDo(pos.storeId, async (instance) => {
+      const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+      let tripped = false;
+      const spy = vi.spyOn(crypto.subtle, "digest").mockImplementation(async (alg, data) => {
+        const out = await origDigest(alg, data);
+        if (!tripped) {
+          tripped = true;
+          instance.revokeDevice(paired.deviceId, "revoked");
+        }
+        return out;
+      });
+      try {
+        return await instance.summary(paired.token);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    expect(res.status).toBe(401);
+    expect((res.body as any).error.code).toBe("device_revoked");
+    const dev = await doSql(pos.storeId, "SELECT last_used_day, revoked_at FROM devices WHERE device_id = ?", paired.deviceId);
+    expect(dev[0].last_used_day).toBeNull();
+    expect(dev[0].revoked_at).toBeGreaterThan(0);
     pos.close();
   });
 });

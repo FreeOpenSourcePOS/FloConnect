@@ -34,6 +34,12 @@ export interface Env {
   POS_BAN_MS?: string;
 }
 
+export const PRODUCT_NAMES: ReadonlyMap<string, string> = new Map([
+  ["flocafe", "FloCafe"],
+  ["floretail", "FloRetail"],
+  ["flosalon", "FloSalon"],
+]);
+
 export function intVar(value: string | undefined, fallback: number): number {
   const n = Number.parseInt(value ?? "", 10);
   return Number.isFinite(n) ? n : fallback;

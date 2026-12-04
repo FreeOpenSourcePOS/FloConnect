@@ -1,16 +1,10 @@
 import { LIMITS, PROTO, parseCredential, parseDeviceToken, type EnrollReply } from "../shared/protocol.ts";
 import { QUERY_KEYS, isB64uLen, isPubkeyB64u, normalizeCode } from "../shared/transcript.ts";
 import { mintStoreId, randomBase64Url, secretsMatch, sha256Hex, verifyStoreId } from "./crypto.ts";
-import { intVar, type Env } from "./env.ts";
+import { intVar, PRODUCT_NAMES, type Env } from "./env.ts";
 import { BASE_HEADERS, errorResponse, json, toResponse } from "./http.ts";
 
 export { StoreRoom } from "./store-room.ts";
-
-const PRODUCT_NAMES: Record<string, string> = {
-  flocafe: "FloCafe",
-  floretail: "FloRetail",
-  flosalon: "FloSalon",
-};
 
 /**
  * Normalizes a client IP for per-IP rate-limit keys. IPv6 addresses are masked to `/64` so a single
@@ -130,7 +124,7 @@ function requireJsonNonBrowser(request: Request): Response | null {
 }
 
 function updateRequired(env: Env, product?: string): Response {
-  const appName = (product && PRODUCT_NAMES[product]) || "FloCafe";
+  const appName = (product && PRODUCT_NAMES.get(product)) || "FloCafe";
   return errorResponse("pos_update_required", `Please update ${appName}`, 426, {
     min_version: env.MIN_POS_VERSION,
   });
@@ -151,7 +145,7 @@ async function handleEnroll(request: Request, env: Env): Promise<Response> {
   if (body instanceof Response) return body;
   const { proto, product, app_version: appVersion, name } = body;
   if (typeof proto !== "number" || !Number.isInteger(proto)) return errorResponse("bad_request", "Invalid proto", 400);
-  if (typeof product !== "string" || !Object.hasOwn(PRODUCT_NAMES, product)) return errorResponse("bad_request", "Unknown product", 400);
+  if (typeof product !== "string" || !PRODUCT_NAMES.has(product)) return errorResponse("bad_request", "Unknown product", 400);
   if (typeof appVersion !== "string" || appVersion.length === 0 || appVersion.length > 32) {
     return errorResponse("bad_request", "Invalid app_version", 400);
   }
@@ -393,11 +387,11 @@ function parseReportQuery(url: URL): Record<string, string | number> | null {
   return query.view === undefined ? null : query;
 }
 
-const STORE_ROUTE_ALLOW: Record<string, string> = {
-  summary: "GET",
-  device: "DELETE",
-  "live/report": "GET",
-};
+const STORE_ROUTE_ALLOW: ReadonlyMap<string, string> = new Map([
+  ["summary", "GET"],
+  ["device", "DELETE"],
+  ["live/report", "GET"],
+]);
 
 async function storesRoute(storeId: string, rest: string, request: Request, env: Env): Promise<Response> {
   const token = bearer(request) ?? "";
@@ -406,7 +400,7 @@ async function storesRoute(storeId: string, rest: string, request: Request, env:
   // The path's store must be the token's store, and a forged id never reaches a Durable Object.
   if (!t || t.storeId !== storeId || !(await verifyStoreId(env.STORE_ID_SECRET, storeId))) return deny();
 
-  const expectedMethod = STORE_ROUTE_ALLOW[rest];
+  const expectedMethod = STORE_ROUTE_ALLOW.get(rest);
   if (!expectedMethod) return errorResponse("not_found", "Not found", 404);
   if (request.method !== expectedMethod) {
     return errorResponse("bad_request", "Method not allowed", 405, {}, { Allow: expectedMethod });
