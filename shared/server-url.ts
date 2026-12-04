@@ -6,8 +6,9 @@ export const DEFAULT_SERVER_ORIGIN = "https://connect.flo.best";
 export type ServerUrlResult = { ok: true; origin: string; host: string } | { ok: false; reason: "empty" | "invalid" | "not_https" | "userinfo" | "not_bare_origin" | "ip_literal" | "localhost" };
 
 /**
- * Accepts only a bare `https` origin: no userinfo, path, query or fragment, no IP literal
- * and no `localhost`. Returns the normalised origin (lower-case host, default port dropped).
+ * Accepts only a bare `https` origin: no userinfo, path, query or fragment, no IP literal,
+ * no `localhost`, and no single-label or trailing-dot host. Returns the normalised origin
+ * (lower-case host, default port dropped).
  */
 export function normalizeServerUrl(input: string): ServerUrlResult {
   const raw = input.trim();
