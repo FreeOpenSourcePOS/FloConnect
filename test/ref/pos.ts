@@ -78,12 +78,51 @@ export class RefPos {
     return { wrappedKey: b64u(new Uint8Array([...nonce, ...sealed])), keyId: kid, k: b64u(p) };
   }
 
+  /** Grace deadlines for newly-approved manual keys before `finish` delivers their token. */
+  private manualGraceUntil = new Map<string, number>();
+
   /** Binds the pending K_dev to the device the server reported in `device.event`. */
   bindQrDevice(deviceId: string, kid: string): void {
     const k = this.pendingByKid.get(kid);
     if (!k) throw new Error("unknown key_id");
     this.keys.set(deviceId, k);
     this.pendingByKid.delete(kid);
+    this.manualGraceUntil.delete(deviceId);
+  }
+
+  /** Marks an already-bound manual device as delivered so later reconnect reconciliation does not keep it past revocation. */
+  markDelivered(deviceId: string): void {
+    this.manualGraceUntil.delete(deviceId);
+  }
+
+  /**
+   * Reconciles local keys against the active device list returned in `hello` (or `devices.list`):
+   * binds pending QR keys whose `key_id` now belongs to an active device, and removes keys absent
+   * from the server list (preserving newly-approved manual keys during their grace window).
+   */
+  reconcileDevices(devices: ReadonlyArray<{ device_id: string; key_id: string }>): boolean {
+    const now = this.now();
+    const known = new Set<string>();
+    let changed = false;
+    for (const d of devices) {
+      if (typeof d?.device_id !== "string" || typeof d?.key_id !== "string") continue;
+      known.add(d.device_id);
+      if (!this.keys.has(d.device_id) && this.pendingByKid.has(d.key_id)) {
+        this.bindQrDevice(d.device_id, d.key_id);
+        changed = true;
+      } else if (this.keys.has(d.device_id)) {
+        this.manualGraceUntil.delete(d.device_id);
+      }
+    }
+    for (const id of [...this.keys.keys()]) {
+      if (known.has(id)) continue;
+      const graceUntil = this.manualGraceUntil.get(id) ?? 0;
+      if (now < graceUntil) continue;
+      this.keys.delete(id);
+      this.manualGraceUntil.delete(id);
+      changed = true;
+    }
+    return changed;
   }
 
   // ---- manual route ----
@@ -115,6 +154,7 @@ export class RefPos {
       nb: Bytes;
       ctx: Bytes;
       deadline: number;
+      revealing?: boolean;
       revealed?: { pka: Bytes; na: Bytes; t: Bytes };
     }
   >();
@@ -183,13 +223,16 @@ export class RefPos {
     this.liveAttempts();
     const a = this.attempts.get(attemptId);
     if (!a) throw new Error("unknown attempt");
-    if (a.revealed) throw new Error("already revealed");
+    if (a.revealing || a.revealed) throw new Error("already revealed");
     const pka = fromB64u(pkaB64);
     const na = fromB64u(naB64);
     if (pka.length !== SIZES.pubkey || pka[0] !== 4 || na.length !== SIZES.nonceSas) throw new Error("bad reveal");
+    a.revealing = true;
     const t = await transcriptHash(a.ctx, pka, a.pkb, na, a.nb);
+    const digits = await sas(t);
+    if (this.attempts.get(attemptId) !== a) throw new Error("unknown attempt");
     a.revealed = { pka, na, t };
-    return { pkb: b64u(a.pkb), nb: b64u(a.nb), sas: await sas(t) };
+    return { pkb: b64u(a.pkb), nb: b64u(a.nb), sas: digits };
   }
 
   /** The owner tapped Approve: make K_dev, wrap it under HKDF(ECDH), return the `pair.decision` fields. */
@@ -204,6 +247,7 @@ export class RefPos {
     const w = new Uint8Array(hkdfSync("sha256", z, a.revealed.t, "floconnect-wrap-v2", 32));
     const { nonce, sealed } = gcmSeal(w, kDev, wrapAadManual(this.storeId, a.deviceId, kid));
     this.keys.set(a.deviceId, { kDev, keyId: kid }); // bound to device_id at once
+    this.manualGraceUntil.set(a.deviceId, this.now() + LIMITS.attemptDeadlineMs + 30_000);
     this.note(kDev, z, w, new Uint8Array(a.ecdh.getPrivateKey()));
     this.attempts.delete(attemptId); // ephemeral private key is dropped
     return { wrappedKey: b64u(new Uint8Array([...nonce, ...sealed])), keyId: kid };
@@ -229,6 +273,7 @@ export class RefPos {
   /** Called on `device.revoke` / `device.event revoked`. */
   forget(deviceId: string): void {
     this.keys.delete(deviceId);
+    this.manualGraceUntil.delete(deviceId);
   }
 
   static sha256Hex(s: string): string {

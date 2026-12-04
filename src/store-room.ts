@@ -491,19 +491,25 @@ export class StoreRoom extends DurableObject<Env> {
     // The only await comes first; everything below is synchronous, so exactly one finish wins.
     const secret = randomBase64Url(32);
     const tokenHash = await sha256Hex(secret);
-    if (this.isBlocked() || !this.attemptIs(row.attempt_id, ["approved"])) return unavailable();
-    const dev = this.getDevice(row.device_id);
+    if (this.isBlocked()) return unavailable();
+    const cur = this.getAttempt();
+    if (!cur || cur.attempt_id !== row.attempt_id || cur.state !== "approved") return unavailable();
+    if (cur.deadline <= Date.now()) {
+      this.sweep();
+      return apiError("pair_timeout", "Pairing took too long", 408, { final: true });
+    }
+    const dev = this.getDevice(cur.device_id);
     const sql = this.ctx.storage.sql;
     sql.exec("DELETE FROM attempt WHERE id = 1");
-    if (!dev || dev.revoked_at || !row.wrapped_key || !row.key_id) return unavailable();
-    sql.exec("UPDATE devices SET token_hash = ? WHERE device_id = ? AND revoked_at IS NULL", tokenHash, row.device_id);
-    this.pushEvent("paired", row.device_id);
+    if (!dev || dev.revoked_at || !cur.wrapped_key || !cur.key_id) return unavailable();
+    sql.exec("UPDATE devices SET token_hash = ? WHERE device_id = ? AND revoked_at IS NULL", tokenHash, cur.device_id);
+    this.pushEvent("paired", cur.device_id);
     const bundle: PairingBundle = {
-      device_token: `flo_dv_${this.storeId}_${row.device_id}_${secret}`,
+      device_token: `flo_dv_${this.storeId}_${cur.device_id}_${secret}`,
       store: { ...this.storeInfo(), paired_at: new Date(dev.created_at).toISOString() },
       generation: this.generation(),
-      key_id: row.key_id,
-      wrapped_key: row.wrapped_key,
+      key_id: cur.key_id,
+      wrapped_key: cur.wrapped_key,
     };
     return { status: 200, body: bundle };
   }

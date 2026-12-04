@@ -85,7 +85,7 @@ Errors in replies use the codes above (`bad_request`, `not_ready` before `hello`
 
 The POS reply timeout is 15 s. On `device.event paired` from the **QR** route the POS binds the pending `K_dev` with that `key_id` to `device.device_id`. On `revoked` it **deletes** that device's `K_dev`.
 
-**Reconnect reconciliation (normative).** `device.event` is fire-and-forget and is not delivered while the POS socket is offline or reconnecting. On every reconnect, once `hello` succeeds, the POS MUST reconcile its local `K_dev` map against the active device list (using `hello` reply `devices` or an immediate `devices.list` call): bind any pending QR key whose `key_id` appears for a new `device_id`, and delete any local key whose `device_id` is no longer active (subject to a short grace period for an in-flight manual approval).
+**Reconnect reconciliation (normative).** `device.event` is fire-and-forget and is not delivered while the POS socket is offline or reconnecting. On every reconnect, once `hello` succeeds, POS clients MUST reconcile their local `K_dev` map against `hello.devices` (or fetch `devices.list` if talking to an older relay that omits it): bind any pending QR key whose `key_id` appears for a new `device_id`, and delete any local key whose `device_id` is no longer active (subject to a short grace period for an in-flight manual approval).
 
 ## 4. Phone HTTP API
 
@@ -229,7 +229,7 @@ The POS receives `query` as a JSON object (strings; `limit` as a number) and has
 
 ## 8. Server URL and custom hosts
 
-The field takes a bare `https` origin only: no userinfo, path, query, fragment, IP literal, `localhost`, single-label or trailing-dot host (`shared/server-url.ts`). A QR's `h=` equal to the default host or the saved field proceeds; any other host needs an explicit confirmation before any request. A store's token and `K_dev` are saved with its origin and are only ever sent there; no redirects.
+The field takes a bare `https` origin only: no userinfo, path, query, fragment, IP literal, `localhost`, single-label or trailing-dot host (`shared/server-url.ts`; trailing-dot rejection is enforced in `shared/server-url.ts` and pending client rollout to FloCafe and RevFlo's copied validators). A QR's `h=` equal to the default host or the saved field proceeds; any other host needs an explicit confirmation before any request. A store's token and `K_dev` are saved with its origin and are only ever sent there; no redirects.
 
 ## 9. Versioning
 

@@ -146,4 +146,21 @@ describe("POS-side pairing limits", () => {
       await expect(pos.onClaim({ attemptId: aid(1), ...IDS })).rejects.toThrow(/no open pairing session/);
     }
   });
+
+  it("R3: concurrent onReveal calls allow only the first reveal to succeed", async () => {
+    const { pos, open } = posWithClock();
+    open();
+    const phone1 = new RefPhone(HOST, "Test Phone", "android");
+    const phone2 = new RefPhone(HOST, "Test Phone", "android");
+    const commit = await pos.onClaim({ attemptId: aid(0), ...IDS });
+    const g1 = await phone1.afterClaim(STORE, "7K3M9Q2X", { attemptId: aid(0), attemptSecret: "s", deviceId: DEVICE, commitHex: commit });
+    const g2 = await phone2.afterClaim(STORE, "7K3M9Q2X", { attemptId: aid(0), attemptSecret: "s", deviceId: DEVICE, commitHex: commit });
+
+    const results = await Promise.allSettled([pos.onReveal(aid(0), g1.pka, g1.na), pos.onReveal(aid(0), g2.pka, g2.na)]);
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(String(rejected[0]!.reason)).toMatch(/already revealed/);
+  });
 });

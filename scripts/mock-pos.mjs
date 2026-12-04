@@ -161,6 +161,7 @@ async function onServerRequest(msg) {
           crypto2.bindQrDevice(p.device.device_id, p.device.key_id);
         } catch {
           // manual route: the key was bound at approve
+          crypto2.markDelivered(p.device.device_id);
         }
       } else crypto2.forget(p.device.device_id);
       persistKeys();
@@ -208,6 +209,7 @@ async function command(line) {
       attemptId = "";
     } else if (cmd === "devices") {
       const r = await rpc("devices.list", {});
+      if (r.ok && Array.isArray(r.payload?.devices) && crypto2.reconcileDevices(r.payload.devices)) persistKeys();
       console.log(r.ok ? r.payload.devices : r.error);
     } else if (cmd === "revoke" || cmd === "revoke-all") {
       const r = await rpc("device.revoke", cmd === "revoke-all" ? { all: true } : { device_id: arg });
@@ -246,20 +248,20 @@ function connect() {
   ws.on("open", () => {
     console.log("connected");
     backoff = 2000;
-    ws.send(
-      JSON.stringify({
-        v: 1,
-        id: "hello-1",
-        type: "hello",
-        payload: {
-          proto,
-          app: "flocafe",
-          app_version: "0.0.0-mock",
-          report_contract: [1],
-          profile: { name: "Mock Cafe", currency: "USD", symbol: "$", locale: "en-US", timezone: "UTC", business_day_start: "04:00" },
-        },
-      }),
-    );
+    rpc("hello", {
+      proto,
+      app: "flocafe",
+      app_version: "0.0.0-mock",
+      report_contract: [1],
+      profile: { name: "Mock Cafe", currency: "USD", symbol: "$", locale: "en-US", timezone: "UTC", business_day_start: "04:00" },
+    })
+      .then((r) => {
+        if (r.ok && Array.isArray(r.payload?.devices) && crypto2.reconcileDevices(r.payload.devices)) {
+          persistKeys();
+        }
+        console.log("<-", JSON.stringify(r));
+      })
+      .catch((e) => console.log("hello failed:", e.message));
     if (!flag("silent")) pingTimer = setInterval(() => ws.send("ping"), pingMs);
   });
 

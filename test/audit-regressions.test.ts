@@ -35,27 +35,51 @@ describe("audit regressions: concurrency & pairing state machine (H1-H4, M1-M2, 
     pos.close();
   });
 
-  it("H2: hello reply includes active delivered devices so a reconnecting POS can reconcile missed QR pairings", async () => {
+  it("H2: hello.devices reconciles missed QR pairings and revocations on reconnect, enabling decrypted reports", async () => {
     const pos = await TestPos.start();
     const { qr } = await pos.openPairing();
     pos.close();
     await sleep(50);
 
-    // Phone scans QR while POS is offline (device.event cannot be delivered).
+    // Phone scans QR while POS is offline (device.event paired cannot be delivered).
     const phone = new Phone();
     const paired = await phone.pairByQr(qr);
+    expect(pos.crypto.keys.has(paired.deviceId)).toBe(false);
 
+    // POS reconnects: hello.devices reconciles the pending QR key so reports decrypt end-to-end.
     await sleep(450); // reconnect throttle
-    const sock = await connectPos(pos.credential);
-    const hello = await sendHello(sock);
-    expect(hello.ok).toBe(true);
-    expect(Array.isArray(hello.payload.devices)).toBe(true);
-    expect(hello.payload.devices).toHaveLength(1);
-    expect(hello.payload.devices[0]).toMatchObject({
-      device_id: paired.deviceId,
-      key_id: paired.keyId,
-    });
-    sock.ws.close(1000);
+    await pos.connect();
+    expect(pos.crypto.keys.has(paired.deviceId)).toBe(true);
+    const decrypted = await phone.reportDecrypted(paired, { view: "sales", date: "2026-12-04" });
+    expect(decrypted.result).toMatchObject({ report_contract_version: 1, basis: "daily-sales-export", total: 1234.5 });
+
+    // Phone self-unpairs while POS is offline (device.event revoked cannot be delivered).
+    pos.close();
+    await sleep(50);
+    const del = await phone.api(`/stores/${paired.storeId}/device`, { method: "DELETE" }, paired.token);
+    expect(del.status).toBe(200);
+    expect(pos.crypto.keys.has(paired.deviceId)).toBe(true);
+
+    // POS reconnects: hello.devices reconciles the missed revocation and drops K_dev.
+    await sleep(450);
+    await pos.connect();
+    expect(pos.crypto.keys.has(paired.deviceId)).toBe(false);
+
+    // An undelivered manual approval keeps its key during the grace window across reconnect, and drops it once grace passes.
+    const { code } = await pos.openPairing();
+    await new Phone().startManual(code);
+    await pos.waitSas();
+    const manualDeviceId = (await doSql(pos.storeId, "SELECT device_id FROM attempt WHERE id = 1"))[0].device_id as string;
+    expect((await pos.decide(true)).ok).toBe(true);
+    expect(pos.crypto.keys.has(manualDeviceId)).toBe(true);
+    let clockMs = Date.now();
+    pos.crypto.now = () => clockMs;
+    expect(pos.crypto.reconcileDevices([])).toBe(false);
+    expect(pos.crypto.keys.has(manualDeviceId)).toBe(true);
+    clockMs += 151_000; // past LIMITS.attemptDeadlineMs + 30s grace
+    expect(pos.crypto.reconcileDevices([])).toBe(true);
+    expect(pos.crypto.keys.has(manualDeviceId)).toBe(false);
+    pos.close();
   });
 
   it("H3: devices.list hides pending approvals, sweeps expired ones, notifies POS, and frees the slot", async () => {
@@ -487,6 +511,48 @@ describe("audit regressions: security, blocking, socket lifecycle & hygiene (H5,
     const dev = await doSql(pos.storeId, "SELECT last_used_day, revoked_at FROM devices WHERE device_id = ?", paired.deviceId);
     expect(dev[0].last_used_day).toBeNull();
     expect(dev[0].revoked_at).toBeGreaterThan(0);
+    pos.close();
+  });
+
+  it("R2: deliver() rechecks attempt.deadline after await sha256Hex, sweeping pending device and returning final 408", async () => {
+    const pos = await TestPos.start();
+    const { code } = await pos.openPairing();
+    const m = await new Phone().startManual(code);
+    await pos.waitSas();
+    expect((await pos.decide(true)).ok).toBe(true);
+    expect(pos.crypto.keys.has(m.claim.device_id)).toBe(true);
+
+    const baseNow = Date.now();
+    const deadline = baseNow + 50;
+    await doSql(pos.storeId, "UPDATE attempt SET deadline = ? WHERE id = 1", deadline);
+
+    const res = await inDo(pos.storeId, async (instance) => {
+      let nowMs = baseNow;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+      const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+      let digestCalls = 0;
+      const digestSpy = vi.spyOn(crypto.subtle, "digest").mockImplementation(async (alg, data) => {
+        digestCalls += 1;
+        const out = await origDigest(alg, data);
+        // Call 1 is matchAttempt(attemptSecret); call 2 is deliver(secret). Advance clock past deadline during deliver().
+        if (digestCalls === 2) nowMs = deadline + 10;
+        return out;
+      });
+      try {
+        return await instance.finish({ attemptId: m.claim.attempt_id, attemptSecret: m.claim.attempt_secret });
+      } finally {
+        digestSpy.mockRestore();
+        nowSpy.mockRestore();
+      }
+    });
+
+    expect(res.status).toBe(408);
+    expect((res.body as any).error).toMatchObject({ code: "pair_timeout", final: true });
+    expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM attempt")).toEqual([{ n: 0 }]);
+    expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM devices")).toEqual([{ n: 0 }]);
+    await sleep(20);
+    expect(pos.events.some((e) => e.kind === "revoked" && e.device.device_id === m.claim.device_id)).toBe(true);
+    expect(pos.crypto.keys.has(m.claim.device_id)).toBe(false);
     pos.close();
   });
 });

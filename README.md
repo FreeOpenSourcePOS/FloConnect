@@ -105,7 +105,7 @@ INSERT OR REPLACE INTO settings (k, v) VALUES ('enroll_daily_cap', '1000');
 
 ## Self-hosting & production deployment
 
-FloConnect runs on Cloudflare Workers Paid (required for SQLite Durable Objects). Keep `wrangler.toml` clean in this public repository by putting your real `database_id` and custom `routes` in a local gitignored `wrangler.production.toml`:
+FloConnect runs on Cloudflare Workers with SQLite Durable Objects (available on both Workers Free and Workers Paid; the production cost estimate in [docs/design.md](docs/design.md) assumes Workers Paid). Keep `wrangler.toml` clean in this public repository by putting your real `database_id` and custom `routes` in a local gitignored `wrangler.production.toml`:
 
 1. Copy the template config:
    ```sh
