@@ -23,7 +23,7 @@ import {
   type StoreInfo,
   type StoreProfile,
 } from "../shared/protocol.ts";
-import { CODE_ALPHABET, isB64uLen, isPubkeyB64u, manualTokenSecret } from "../shared/transcript.ts";
+import { CODE_ALPHABET, isB64uLen, isPubkeyB64u } from "../shared/transcript.ts";
 import { randomBase64Url, randomHex, safeEqual, sha256Hex } from "./crypto.ts";
 import { intVar, type Env } from "./env.ts";
 import { apiError, errorResponse } from "./http.ts";
@@ -79,7 +79,6 @@ type AttemptRow = {
   commit_hex: string;
   state: string;
   deadline: number;
-  token_hash: string | null;
   wrapped_key: string | null;
   key_id: string | null;
 };
@@ -118,6 +117,8 @@ export class StoreRoom extends DurableObject<Env> {
   private waiters = new Map<string, Array<() => void>>();
   private deviceHits = new Map<string, { start: number; n: number }>();
   private storeHits = { start: 0, n: 0 };
+  /** Per-socket request budget, in memory only (no storage writes on the hot path). Resets if the object is evicted. */
+  private sockHits = new WeakMap<WebSocket, { start: number; n: number; tokens: number; refillAt: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -132,7 +133,7 @@ export class StoreRoom extends DurableObject<Env> {
         "CREATE TABLE IF NOT EXISTS pairing (id INTEGER PRIMARY KEY CHECK(id = 1), code_hash TEXT, qr_secret_hash TEXT, qr_wrapped_key TEXT, key_id TEXT, attempts INTEGER, expires_at INTEGER)",
       );
       sql.exec(
-        "CREATE TABLE IF NOT EXISTS attempt (id INTEGER PRIMARY KEY CHECK(id = 1), attempt_id TEXT, secret_hash TEXT, device_id TEXT, device_name TEXT, platform TEXT, app_version TEXT, commit_hex TEXT, state TEXT, deadline INTEGER, token_hash TEXT, wrapped_key TEXT, key_id TEXT)",
+        "CREATE TABLE IF NOT EXISTS attempt (id INTEGER PRIMARY KEY CHECK(id = 1), attempt_id TEXT, secret_hash TEXT, device_id TEXT, device_name TEXT, platform TEXT, app_version TEXT, commit_hex TEXT, state TEXT, deadline INTEGER, wrapped_key TEXT, key_id TEXT)",
       );
       sql.exec("CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, device_id TEXT)");
     });
@@ -330,7 +331,10 @@ export class StoreRoom extends DurableObject<Env> {
     const s = this.getSession();
     if (!s || s.expires_at <= now || !safeEqual(a.codeHash, s.code_hash) || s.attempts >= LIMITS.maxAttemptsPerCode) return unavailable();
     const cur = this.getAttempt();
-    if (cur && ACTIVE_STATES.includes(cur.state)) return unavailable(); // one active attempt per session
+    // One active attempt per session. An approved attempt also blocks until its phone collected the
+    // bundle or the deadline passed (sweep then deletes its device row): replacing it would leave a
+    // live token that nobody was ever given.
+    if (cur && (ACTIVE_STATES.includes(cur.state) || cur.state === "approved")) return unavailable();
 
     // 10 claims per hour per store.
     const winStart = Number(this.getMeta("claim_win") ?? "0");
@@ -380,11 +384,10 @@ export class StoreRoom extends DurableObject<Env> {
   async reveal(a: { attemptId: string; attemptSecret: string; pka: string; na: string }): Promise<ApiResult> {
     this.sweep();
     const row = await this.matchAttempt(a.attemptId, a.attemptSecret);
-    if (!row || row.state !== "claimed") return unavailable();
-    // Set before any await: a second reveal now finds the state changed.
-    const tokenHash = await sha256Hex(await manualTokenSecret(a.attemptSecret, row.device_id));
-    if (!this.attemptIs(a.attemptId, ["claimed"])) return unavailable();
-    this.ctx.storage.sql.exec("UPDATE attempt SET state = 'revealing', token_hash = ? WHERE id = 1", tokenHash);
+    // The state is checked again after the await and changed with no await in between:
+    // a second reveal now finds it changed.
+    if (!row || !this.attemptIs(a.attemptId, ["claimed"])) return unavailable();
+    this.ctx.storage.sql.exec("UPDATE attempt SET state = 'revealing' WHERE id = 1");
 
     const r = await this.sendRequest("pair.reveal", { attempt_id: a.attemptId, pka: a.pka, na: a.na });
     if (!this.attemptIs(a.attemptId, ["revealing"])) return unavailable();
@@ -409,7 +412,7 @@ export class StoreRoom extends DurableObject<Env> {
       if (!row || row.attempt_id !== a.attemptId) {
         return apiError("pair_timeout", "Pairing did not finish", 408, { final: true });
       }
-      if (row.state === "approved") return this.deliver(row, a.attemptSecret);
+      if (row.state === "approved") return this.deliver(row);
       if (row.state === "rejected") {
         this.ctx.storage.sql.exec("DELETE FROM attempt WHERE id = 1");
         return apiError("pair_rejected", "The owner rejected this phone", 409);
@@ -444,11 +447,20 @@ export class StoreRoom extends DurableObject<Env> {
     return unavailable();
   }
 
-  private async deliver(row: AttemptRow, attemptSecret: string): Promise<ApiResult> {
+  /**
+   * Mints the device token secret here, at delivery: random, unrelated to `attempt_secret`, and sent
+   * once. Until now the device row holds a placeholder hash that no secret can match.
+   */
+  private async deliver(row: AttemptRow): Promise<ApiResult> {
+    // The only await comes first; everything below is synchronous, so exactly one finish wins.
+    const secret = randomBase64Url(32);
+    const tokenHash = await sha256Hex(secret);
+    if (!this.attemptIs(row.attempt_id, ["approved"])) return unavailable();
     const dev = this.getDevice(row.device_id);
-    this.ctx.storage.sql.exec("DELETE FROM attempt WHERE id = 1");
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM attempt WHERE id = 1");
     if (!dev || dev.revoked_at || !row.wrapped_key || !row.key_id) return unavailable();
-    const secret = await manualTokenSecret(attemptSecret, row.device_id);
+    sql.exec("UPDATE devices SET token_hash = ? WHERE device_id = ? AND revoked_at IS NULL", tokenHash, row.device_id);
     this.pushEvent("paired", row.device_id);
     const bundle: PairingBundle = {
       device_token: `flo_dv_${this.storeId}_${row.device_id}_${secret}`,
@@ -501,7 +513,9 @@ export class StoreRoom extends DurableObject<Env> {
     }
     const s = this.getSession();
     if (s && s.expires_at <= now) sql.exec("DELETE FROM pairing WHERE id = 1");
-    sql.exec("DELETE FROM devices WHERE revoked_at IS NOT NULL AND revoked_at < ?", now - REVOKED_KEEP_MS);
+    // Read first: a DELETE that removes nothing is still a write transaction on every pairing call.
+    const stale = sql.exec("SELECT 1 FROM devices WHERE revoked_at IS NOT NULL AND revoked_at < ? LIMIT 1", now - REVOKED_KEEP_MS).toArray();
+    if (stale.length > 0) sql.exec("DELETE FROM devices WHERE revoked_at IS NOT NULL AND revoked_at < ?", now - REVOKED_KEEP_MS);
   }
 
   /** Whichever route completes (or the owner rejects) burns the code and the QR. */
@@ -631,8 +645,14 @@ export class StoreRoom extends DurableObject<Env> {
     if (!safeEqual(await sha256Hex(cred.secret), stored)) return errorResponse("unauthorized", "Invalid credential", 401);
     if (this.getMeta("blocked") === "1") return errorResponse("store_blocked", "This store is blocked", 403);
 
-    // One accepted connect per throttle window per store.
+    // After close 4429 the store waits out a ban (one meta read here, one meta write only when it starts).
     const now = Date.now();
+    const banUntil = Number(this.getMeta("ban_until") ?? "0");
+    if (now < banUntil) {
+      return errorResponse("rate_limited", "Too many requests on the last connection", 429, {}, { "Retry-After": String(Math.max(1, Math.ceil((banUntil - now) / 1000))) });
+    }
+
+    // One accepted connect per throttle window per store.
     const throttle = intVar(this.env.CONNECT_THROTTLE_MS, 5000);
     const last = Number(this.getMeta("last_connect_ms") ?? "0");
     if (now - last < throttle) {
@@ -676,6 +696,8 @@ export class StoreRoom extends DurableObject<Env> {
     const req = frame.req;
     const state = ws.deserializeAttachment() as SocketState | null;
     if (!state || state.dead) return;
+    // `hello` is accepted once per socket (a reconnect is a new socket); the rest is a request budget.
+    if ((req.type === "hello" && state.hello) || this.overBudget(ws, req.type)) return this.banStore(ws);
     if (req.type === "hello") {
       const reply = await this.onHello(ws, state, req);
       if (reply) ws.send(JSON.stringify(reply));
@@ -695,9 +717,57 @@ export class StoreRoom extends DurableObject<Env> {
     }
   }
 
+  /** Counts one POS request. True when the socket is over its per-minute budget or its `pair.open` bucket is empty. */
+  private overBudget(ws: WebSocket, type: string): boolean {
+    const now = Date.now();
+    const burst = intVar(this.env.PAIR_OPEN_BURST, LIMITS.pairOpenBurst);
+    const refill = Math.max(1, intVar(this.env.PAIR_OPEN_REFILL_MS, LIMITS.pairOpenRefillMs));
+    let h = this.sockHits.get(ws);
+    if (!h) {
+      h = { start: now, n: 0, tokens: burst, refillAt: now };
+      this.sockHits.set(ws, h);
+    }
+    if (now - h.start >= 60_000) {
+      h.start = now;
+      h.n = 0;
+    }
+    h.n += 1;
+    let over = h.n > intVar(this.env.POS_REQUESTS_PER_MIN, LIMITS.posRequestsPerMin);
+    if (type === "pair.open") {
+      const gained = Math.floor((now - h.refillAt) / refill);
+      if (gained > 0) {
+        h.tokens = Math.min(burst, h.tokens + gained);
+        h.refillAt = h.tokens >= burst ? now : h.refillAt + gained * refill;
+      } else if (h.tokens >= burst) {
+        h.refillAt = now;
+      }
+      if (h.tokens <= 0) over = true;
+      else h.tokens -= 1;
+    }
+    return over;
+  }
+
+  /** Closes the socket with 4429 and refuses this store's reconnects for a while. */
+  private banStore(ws: WebSocket): void {
+    this.setMeta("ban_until", String(Date.now() + intVar(this.env.POS_BAN_MS, LIMITS.posBanMs)));
+    this.drop(ws, CloseCode.TooManyRequests, "too many requests");
+  }
+
+  /** A socket that was already replaced or dropped must not end an attempt that belongs to the live one. */
+  private endAttemptIfLive(ws: WebSocket): void {
+    let live = false;
+    try {
+      const state = ws.deserializeAttachment() as SocketState | null;
+      live = !!state && !state.dead;
+    } catch {
+      // unreadable attachment: treat as not live
+    }
+    if (live) this.endActiveAttempt();
+  }
+
   override async webSocketClose(ws: WebSocket, code: number): Promise<void> {
     this.failPendingFor(ws);
-    this.endActiveAttempt();
+    this.endAttemptIfLive(ws);
     try {
       // Echo a valid close code. 1005/1006 and out-of-range values cannot be sent.
       ws.close(code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 ? code : 1000);
@@ -708,7 +778,7 @@ export class StoreRoom extends DurableObject<Env> {
 
   override async webSocketError(ws: WebSocket): Promise<void> {
     this.failPendingFor(ws);
-    this.endActiveAttempt();
+    this.endAttemptIfLive(ws);
   }
 
   // ---- POS requests handled here ----
@@ -802,9 +872,9 @@ export class StoreRoom extends DurableObject<Env> {
     }
     if (!isB64uLen(p.wrapped_key, 60) || !isB64uLen(p.key_id, 8)) return fail(id, "bad_request", "Invalid wrapped_key or key_id", 400);
     if (this.activeDeviceCount() >= LIMITS.maxDevices) return fail(id, "device_limit", "This store already has 10 phones", 409);
-    if (!a.token_hash) return fail(id, "internal", "Attempt has no token", 500);
-    // Only now does a device row (and so a usable token) exist.
-    this.insertDevice(a.device_id, a.token_hash, a.device_name, a.platform, a.app_version, p.key_id, Date.now());
+    // Only now does a device row exist, and it still has no usable token: `deliver` mints one.
+    // The placeholder is not a hex digest, so no secret can ever match it.
+    this.insertDevice(a.device_id, `pending:${a.attempt_id}`, a.device_name, a.platform, a.app_version, p.key_id, Date.now());
     sql.exec("UPDATE attempt SET state = 'approved', wrapped_key = ?, key_id = ? WHERE id = 1", p.wrapped_key, p.key_id);
     this.burnSession();
     this.audit("paired_manual", a.device_id);

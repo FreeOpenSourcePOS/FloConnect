@@ -8,7 +8,6 @@ import {
   fromB64u,
   fromHex,
   keyId,
-  manualTokenSecret,
   normalizeCode,
   pairCtx,
   queryHash,
@@ -53,13 +52,15 @@ describe("shared/transcript.ts against shared/test-vectors.json", () => {
     expect(await sas(t)).toBe(P.sas);
   });
 
-  it("key_id, wrap AADs, report AAD, token secret", async () => {
+  it("key_id, wrap AADs, report AAD; no token secret is derived from pairing values", async () => {
+    // The device token secret is random and minted at delivery, so the vectors hold none.
+    expect(Object.keys(P)).not.toContain("token_secret");
+    expect(Object.keys(P)).not.toContain("attempt_secret");
     expect(await keyId(fromHex(P.k_dev_hex))).toBe(P.key_id);
     expect(toHex(wrapAadManual(P.store_id, P.device_id, P.key_id))).toBe(P.wrap_aad_hex);
     expect(toHex(wrapAadQr(V.qr.store_id, V.qr.key_id))).toBe(V.qr.aad_hex);
     expect(toHex(wrapSaltQr(V.qr.store_id, V.qr.key_id))).toBe(V.qr.salt_hex);
     expect(toHex(await reportAad(V.report.store_id, V.report.device_id, V.report.key_id, V.report.rid, V.report.query))).toBe(V.report.aad_hex);
-    expect(await manualTokenSecret(P.attempt_secret, P.device_id)).toBe(P.token_secret);
   });
 });
 

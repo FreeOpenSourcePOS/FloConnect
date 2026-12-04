@@ -25,6 +25,8 @@ export const CloseCode = {
   PosTimeout: 4408,
   /** Protocol too old. Stop reconnecting for at least 1 hour and ask the owner to update. */
   UpdateRequired: 4426,
+  /** The POS sent too many requests on this socket. Reconnects are refused (429) for a while. */
+  TooManyRequests: 4429,
 } as const;
 
 /** Reconnect guidance for clients, in milliseconds. */
@@ -82,6 +84,14 @@ export const LIMITS = {
   maxInFlight: 4,
   maxBodyBytes: 4096,
   posReplyTimeoutMs: 15_000,
+  /** Per POS socket: requests (not replies) per minute, and the `pair.open` bucket (burst, then one per refill). */
+  posRequestsPerMin: 60,
+  pairOpenBurst: 3,
+  pairOpenRefillMs: 10_000,
+  /** After close 4429 the store's reconnects are refused this long. */
+  posBanMs: 60_000,
+  /** The POS's own pairing limits (protocol.md 5.2). A malicious relay ignores the server's, so the POS enforces these. */
+  posClaimsPerDay: 20,
 } as const;
 
 const DEVICE_TOKEN_RE = /^flo_dv_([0-9a-f]{24})_([0-9a-f]{16})_([A-Za-z0-9_-]{43})$/;
@@ -227,6 +237,10 @@ export function parseFrame(text: string): Frame | null {
   if (r.v !== 1) return null;
   if (r.type === "reply") {
     if (typeof r.re !== "string" || typeof r.ok !== "boolean") return null;
+    // A failed reply always carries an error object; a POS that sends none gets `bad_reply`.
+    if (!r.ok && (typeof r.error !== "object" || r.error === null || Array.isArray(r.error))) {
+      r.error = { code: "bad_reply", message: "The POS reported an error", status: 502 };
+    }
     return { kind: "reply", reply: r as unknown as Reply };
   }
   if (typeof r.id !== "string" || r.id.length === 0 || r.id.length > 64) return null;

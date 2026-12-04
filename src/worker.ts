@@ -25,15 +25,49 @@ async function authFailLimited(env: Env, request: Request): Promise<boolean> {
   return !success;
 }
 
+/** Per-IP brake that runs before any Durable Object is called for a request that is not yet authenticated. */
+async function preAuthLimited(env: Env, request: Request): Promise<boolean> {
+  const { success } = await env.PREAUTH_LIMITER.limit({ key: clientIp(request) });
+  return !success;
+}
+
 function tooMany(): Response {
   return errorResponse("rate_limited", "Too many requests", 429, {}, { "Retry-After": "60" });
 }
 
-async function readSmallJson(request: Request): Promise<Record<string, unknown> | null> {
+/**
+ * Reads a body as text, stopping at `max` bytes: a chunked upload with no Content-Length is never
+ * read past the limit. Returns null when it is over.
+ */
+async function readCapped(request: Request, max: number): Promise<string | null> {
   const declared = Number(request.headers.get("Content-Length") ?? "0");
-  if (declared > MAX_BODY_BYTES) return null;
-  const text = await request.text();
-  if (text.length > MAX_BODY_BYTES) return null;
+  if (declared > max) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
+async function readSmallJson(request: Request): Promise<Record<string, unknown> | null> {
+  const text = await readCapped(request, MAX_BODY_BYTES);
+  if (text === null) return null;
   try {
     const data: unknown = JSON.parse(text);
     return typeof data === "object" && data !== null && !Array.isArray(data) ? (data as Record<string, unknown>) : null;
@@ -121,6 +155,7 @@ async function handlePosConnect(request: Request, env: Env): Promise<Response> {
     return (await authFailLimited(env, request)) ? tooMany() : errorResponse("not_found", "Unknown store", 404);
   }
 
+  if (await preAuthLimited(env, request)) return tooMany();
   const response = await env.STORE_ROOM.getByName(cred.storeId).fetch(request);
   if (response.status === 401 && (await authFailLimited(env, request))) return tooMany();
   return response;
@@ -189,10 +224,8 @@ type Body = Record<string, unknown>;
 
 /** Reads a JSON object of at most 4 KiB. Returns an error Response instead of a body when it is not one. */
 async function readBody(request: Request): Promise<Body | Response> {
-  const declared = Number(request.headers.get("Content-Length") ?? "0");
-  if (declared > LIMITS.maxBodyBytes) return errorResponse("payload_too_large", "Request body too large", 413);
-  const text = await request.text();
-  if (new TextEncoder().encode(text).byteLength > LIMITS.maxBodyBytes) return errorResponse("payload_too_large", "Request body too large", 413);
+  const text = await readCapped(request, LIMITS.maxBodyBytes);
+  if (text === null) return errorResponse("payload_too_large", "Request body too large", 413);
   try {
     const data: unknown = JSON.parse(text);
     if (typeof data === "object" && data !== null && !Array.isArray(data)) return data as Body;
@@ -226,6 +259,7 @@ async function pairingRoute(name: string, request: Request, env: Env): Promise<R
       const d = deviceFields(b);
       if (!d || typeof b.store_id !== "string" || !isB64uLen(b.p, 16)) return bad();
       if (!(await verifyStoreId(env.STORE_ID_SECRET, b.store_id))) return uniform404();
+      if (await preAuthLimited(env, request)) return tooMany();
       return toResponse(await env.STORE_ROOM.getByName(b.store_id).redeem({ p: b.p, ...d }));
     }
     case "claim": {
@@ -246,6 +280,8 @@ async function pairingRoute(name: string, request: Request, env: Env): Promise<R
       if (typeof id !== "string" || !/^[0-9a-f]{40}$/.test(id) || !isB64uLen(b.attempt_secret, 32)) return bad();
       const storeId = id.slice(0, 24);
       if (!(await verifyStoreId(env.STORE_ID_SECRET, storeId))) return uniform404();
+      if (name === "reveal" && (!isPubkeyB64u(b.pka) || !isB64uLen(b.na, 16))) return bad();
+      if (await preAuthLimited(env, request)) return tooMany();
       const stub = env.STORE_ROOM.getByName(storeId);
       if (name === "finish") return toResponse(await stub.finish({ attemptId: id, attemptSecret: b.attempt_secret }));
       if (!isPubkeyB64u(b.pka) || !isB64uLen(b.na, 16)) return bad();
@@ -287,6 +323,8 @@ async function storesRoute(storeId: string, rest: string, request: Request, env:
   const deny = async () => ((await authFailLimited(env, request)) ? tooMany() : errorResponse("unauthorized", "Invalid token", 401));
   // The path's store must be the token's store, and a forged id never reaches a Durable Object.
   if (!t || t.storeId !== storeId || !(await verifyStoreId(env.STORE_ID_SECRET, storeId))) return deny();
+  // A well-formed fake token for a real store must not reach its Durable Object without limit.
+  if (await preAuthLimited(env, request)) return tooMany();
   const stub = env.STORE_ROOM.getByName(storeId);
 
   let result: Response;

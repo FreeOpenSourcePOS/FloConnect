@@ -36,7 +36,7 @@ HTTP errors are `{ "error": { "code", "message", ["min_version"], ["final"] }, "
 | 503 | `store_offline` | no live POS socket |
 | 504 | `pos_timeout` | the POS did not answer in 15 s |
 
-Any other `code` on a report is a POS error passed through in clear (status 400-599; a POS-sent 401 or 403 is turned into 502 so it cannot make the app purge its token).
+A failed POS reply (`ok:false`) with no `error` object is treated as `bad_reply` (502). Any other `code` on a report is a POS error passed through in clear (status 400-599; a POS-sent 401 or 403 is turned into 502 so it cannot make the app purge its token).
 
 RevFlo today maps by HTTP status: 401 purge, 404 invalid code, 429 with `Retry-After`, 503/504/408 "offline or timeout", 409 "POS busy". Note `busy` is 429 here (design section 3), not 409.
 
@@ -48,7 +48,9 @@ RevFlo today maps by HTTP status: 401 purge, 404 invalid code, 429 with `Retry-A
 
 `GET /v1/pos/connect?proto=1` with `Upgrade: websocket` and `Authorization: Bearer <credential>`. Refusals: 400, 401, 403 `store_blocked`, 404, 426, 429 (`Retry-After`; one accepted connect per 5 s per store). One socket per store; a newer one closes the older with `4000`.
 
-Frames are text JSON, at most 1 MiB. Close codes: `4000` replaced, `4403` blocked, `4408` POS timeout (server dropped it), `4426` update required. After `4403` or `4426` the POS must not reconnect for at least 1 hour; otherwise reconnect with jittered backoff 2 s to 2 min.
+Frames are text JSON, at most 1 MiB. Close codes: `4000` replaced, `4403` blocked, `4408` POS timeout (server dropped it), `4426` update required, `4429` too many requests. After `4403` or `4426` the POS must not reconnect for at least 1 hour; after `4429` not for 1 minute (the server answers 429 with `Retry-After` until then); otherwise reconnect with jittered backoff 2 s to 2 min.
+
+Per-socket request limits (counted in server memory; replies and the text `ping` do not count): `hello` **once per socket** (a reconnect is a new socket and sends its own `hello`); at most 60 requests per minute; `pair.open` at most 3 in a burst, then 1 per 10 s. Going over closes the socket with `4429`. Showing the QR again takes one `pair.open`, so ordinary use never comes near these.
 
 Liveness: the POS sends the **text** `ping` every 30 s; the runtime answers `pong` by itself. No protocol-level pings. The store counts as online if a `hello` was accepted and the last pong is under 75 s old.
 
@@ -148,7 +150,17 @@ The phone unpairs itself → `200 { "revoked":1 }`. The POS gets `device.event r
 3. Phone checks `C`, computes `T` and the number, shows it. The owner compares on the POS and taps Approve **only if equal**.
 4. Approve: POS creates `K_dev`, `Z = ECDH(skb, pka)`, wraps (6.2), sends `pair.decision`, binds `K_dev` to `device_id`, drops `skb`. Only now the server creates the device row; `finish` delivers the bundle once. Reject: the server burns the code; `finish` gets `409`.
 
-Limits: attempt deadline 120 s from `claim` (covers all steps); one active attempt per session; 3 attempts per code; Approve/Reject/QR redeem burn the session; a POS socket loss or a new `pair.open` ends an undecided attempt; an approved bundle not fetched by the deadline is discarded with its device row.
+Server limits: attempt deadline 120 s from `claim` (covers all steps); one active attempt per session; 3 attempts per code; Approve/Reject/QR redeem burn the session; a POS socket loss or a new `pair.open` ends an undecided attempt; an approved bundle not fetched by the deadline is discarded with its device row. While an approved attempt waits for its phone, no new claim is accepted (so its device row can never be orphaned).
+
+**POS-side limits (normative).** The server's limits do not protect against a malicious relay, because the relay *is* the server: it can send `pair.claim` and `pair.reveal` as often as it likes, work out the POS's number for each try (everything in `T` is public) and keep the try whose number equals the phone's. So the POS enforces these itself and must not rely on the server for any of them:
+
+1. **Open session only.** Accept `pair.claim` only while the session from this POS's own `pair.open` is live: its reply was received, `expires_at` has not passed, and the code has not been burned. Use the code this POS holds, never one supplied by the server. Otherwise reply with an error (for example `pair_unavailable`, 409) and show nothing.
+2. **One outstanding attempt.** At most one attempt is open at a time (claimed, revealed or waiting for the owner). A new `pair.claim` while one is open is refused. **A prompt that is on screen is never replaced or dismissed by a later message.** An attempt ends on Approve, Reject, its own 120 s deadline (clocked by the POS from the `pair.claim` it received), a lost socket, or a new `pair.open`.
+3. **3 attempts per code, counted on the POS.** The count belongs to the code, not to the socket: a reconnect keeps it. A fourth `pair.claim` burns the code locally (the POS then needs a new `pair.open`). Approve and Reject burn it too.
+4. **Global per-day limit.** At most 20 accepted `pair.claim` in any 24 hours, over all codes. This bounds a relay that makes the owner open code after code (each failed attempt invites the owner to try again). Over the limit the POS refuses claims and may tell the owner to try tomorrow. Keep the timestamps (they are small) so a restart does not reset the limit.
+5. **First reveal only** (already in step 2 above), and `attempt_id` must be `store_id` + 16 hex and `device_id` 16 hex; anything else is refused.
+
+With these, a relay gets at most 3 numbers per code and 20 per day, and each one is a prompt the owner can see and reject, so the odds stay at 10^-6 per try. The reference implementation is `RefPos` in [`test/ref/pos.ts`](../test/ref/pos.ts) (tested in `test/pos-limits.test.ts`); [`scripts/mock-pos.mjs`](../scripts/mock-pos.mjs) uses it.
 
 ## 6. Crypto bytes
 
@@ -180,7 +192,7 @@ wrapped_key = b64u( nonce(12) ‖ AES-256-GCM(W, nonce, K_dev, aad) )
 
 `device_name` and `platform` are the values the phone sent in `claim` (the POS got the same from the server; a changed value changes `C`). Note `"fc-sas"` is raw bytes (no `lp`), and `ctx` is not length-prefixed again inside `C` and `T`. The phone verifies `C` against `commit` before showing the number, and checks that `SHA-256(K_dev)` gives the delivered `key_id`.
 
-The device token secret in the manual route is derived by the server: `b64u(SHA-256("fc-token" ‖ lp(attempt_secret) ‖ lp(device_id)))`. Clients treat the token as opaque.
+The device token secret in the manual route is **random**: the server mints 32 random bytes (b64u) when `finish` delivers the bundle, stores only their SHA-256, and sends the token once. It is unrelated to `attempt_secret` (which crosses the wire several times and expires with the attempt), and no token exists before delivery. Clients treat the token as opaque, so there is nothing to compute and no test vector for it.
 
 ### 6.3 Report encryption
 
@@ -227,5 +239,9 @@ The field takes a bare `https` origin only: no userinfo, path, query, fragment, 
 | Reports | 30/min per device, 120/min per store |
 | Claims | 5/min per IP (Worker), 10/hour per store, 3 attempts per code |
 | Bad tokens | 20/min per IP, then 429 |
+| Unauthenticated calls into a store (POS connect, `redeem`, `reveal`, `finish`, `/stores/…`) | 120/min per IP, answered 429 at the Worker **before** the Durable Object |
+| POS socket | `hello` once; 60 requests/min; `pair.open` burst 3 then 1 per 10 s; over it: close `4429`, reconnect refused 60 s |
+| POS (its own, section 5.2) | one open session, one outstanding attempt, 3 attempts per code, 20 claims per day |
+| Body streaming | read as a stream and cut at 4 KiB (a chunked upload is not read past that) |
 | Devices | 10 active per store |
 | Code lifetime / attempt deadline / POS reply | 5 min / 120 s / 15 s |

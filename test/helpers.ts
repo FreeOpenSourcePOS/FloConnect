@@ -105,6 +105,11 @@ export function doSql(storeId: string, query: string, ...params: unknown[]): Pro
   return runInDurableObject(stubFor(storeId), async (_instance, state) => state.storage.sql.exec(query, ...(params as any[])).toArray());
 }
 
+/** Test-only: run a function against the live StoreRoom instance (untyped, so tests can reach private members). */
+export function inDo<R>(storeId: string, fn: (instance: any) => R | Promise<R>): Promise<R> {
+  return runInDurableObject(stubFor(storeId), async (instance) => fn(instance)) as Promise<R>;
+}
+
 /** Test-only: age the open pairing session so it counts as expired (code and QR), in the DO and in D1. */
 export async function expireSession(storeId: string): Promise<void> {
   await doSql(storeId, "UPDATE pairing SET expires_at = 1");

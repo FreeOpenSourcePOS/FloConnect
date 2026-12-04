@@ -32,6 +32,8 @@ export class TestPos {
   tamper?: (req: { rid: string; device_id: string; kid?: string; query: Record<string, unknown> }) => { rid: string; device_id: string; kid?: string; query: Record<string, unknown> };
   rawReport?: (req: unknown) => { ok: true; payload: unknown } | { ok: false; code: string; status: number };
   generatedAt: () => string = () => new Date().toISOString();
+  /** Test hook: return a frame (object or string) to send instead of the normal answer to a server request. */
+  override?: (req: { id: string; type: string; payload: any }) => unknown;
   private rpcs = new Map<string, (r: any) => void>();
   private seq = 0;
 
@@ -47,6 +49,7 @@ export class TestPos {
   }
 
   async connect(): Promise<void> {
+    this.crypto.onSocketLost(); // a new socket: no attempt survives on the POS side
     this.sock = await connectPos(this.credential);
     this.sock.ws.addEventListener("message", (e) => void this.onMessage(String(e.data)));
     const r = await this.rpc("hello", HELLO);
@@ -97,13 +100,16 @@ export class TestPos {
     const m = JSON.parse(text);
     if (m.type === "reply") return void this.rpcs.get(m.re)?.(m);
     const p = m.payload;
+    // Test hook: answer a server request with raw bytes of the test's choosing.
+    const raw = this.override?.(m);
+    if (raw !== undefined) return this.sock.send(typeof raw === "string" ? raw : JSON.stringify(raw));
     try {
       switch (m.type) {
         case "pair.claim": {
           this.attemptId = p.attempt_id;
           this.sas = null;
           this.claimRequest = { device_name: p.device_name, platform: p.platform };
-          const commit = await this.crypto.onClaim({ attemptId: p.attempt_id, deviceId: p.device_id, deviceName: p.device_name, platform: p.platform, code: this.code });
+          const commit = await this.crypto.onClaim({ attemptId: p.attempt_id, deviceId: p.device_id, deviceName: p.device_name, platform: p.platform });
           return this.reply(m.id, { commit });
         }
         case "pair.reveal": {
@@ -152,6 +158,7 @@ export class TestPos {
     const r = await this.rpc("pair.open", { wrapped_key: q.wrappedKey, key_id: q.keyId, ...(revokeAll ? { revoke_all: true } : {}) });
     if (!r.ok) throw new Error("pair.open failed " + JSON.stringify(r));
     this.code = r.payload.code;
+    this.crypto.sessionOpened(r.payload.code, r.payload.expires_at);
     return { code: r.payload.code, qr: `${r.payload.qr}&k=${q.k}`, expiresAt: r.payload.expires_at };
   }
 

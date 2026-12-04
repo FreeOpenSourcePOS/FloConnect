@@ -99,9 +99,7 @@
     "key_id": "7gcLKUABFe4",
     "wrap_aad_hex": "0000000577726170320000001830313233343536373839616263646566303132333435363700000010666564636261393837363534333231300000000b3767634c4b554142466534",
     "wrap_nonce_hex": "909192939495969798999a9b",
-    "wrapped_key": "kJGSk5SVlpeYmZqbuu_bmZYqcVZwxn2ZV4eKH5gBQ6KTwovIXFh7qYyceb3aIJSxf39EJp_Hu0W4x0qA",
-    "attempt_secret": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
-    "token_secret": "C8vLtRpBgR6AHK-pka0e4FL0JhQv1RCg8tkeb5GI5mk"
+    "wrapped_key": "kJGSk5SVlpeYmZqbuu_bmZYqcVZwxn2ZV4eKH5gBQ6KTwovIXFh7qYyceb3aIJSxf39EJp_Hu0W4x0qA"
   },
   "qr": {
     "store_id": "0123456789abcdef01234567",

@@ -152,12 +152,15 @@ describe("manual route (numeric comparison)", () => {
     const phone = new Phone();
     const first = await phone.startManual(code);
     await expireAttempt(pos.storeId);
+    pos.crypto.expireAttempts(); // the POS's own 120 s deadline
     // The stale attempt is gone: its phone is told so, and the code is free again.
     expect((await first.finishOnce()).status).toBe(404);
     await phone.startManual(code);
     await expireAttempt(pos.storeId);
+    pos.crypto.expireAttempts();
     await phone.startManual(code); // third attempt
     await expireAttempt(pos.storeId);
+    pos.crypto.expireAttempts();
     const fourth = await phone.post("/pairing/claim", { code, device_name: "x", platform: "ios", app_version: "1" });
     expect(fourth.status).toBe(404);
     pos.close();

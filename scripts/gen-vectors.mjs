@@ -83,8 +83,6 @@ const kid = b64u(sha(kDev).subarray(0, 8));
 const aadManual = Buffer.concat([lp("wrap2"), lp(P.store_id), lp(P.device_id), lp(kid)]);
 const wrapNonceM = seq(0x90, 12);
 const wrappedManual = Buffer.concat([wrapNonceM, gcm(W, wrapNonceM, kDev, aadManual)]);
-const attemptSecret = b64u(seq(0xa0, 32));
-const tokenSecret = b64u(sha("fc-token", lp(attemptSecret), lp(P.device_id)));
 
 // ---- QR route ----
 const pSecret = seq(0xb0, 32);
@@ -133,8 +131,6 @@ const out = {
     wrap_aad_hex: hex(aadManual),
     wrap_nonce_hex: hex(wrapNonceM),
     wrapped_key: b64u(wrappedManual),
-    attempt_secret: attemptSecret,
-    token_secret: tokenSecret,
   },
   qr: {
     store_id: P.store_id,

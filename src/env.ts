@@ -8,6 +8,7 @@ export interface Env {
   ENROLL_LIMITER: RateLimit;
   AUTH_FAIL_LIMITER: RateLimit;
   CLAIM_LIMITER: RateLimit;
+  PREAUTH_LIMITER: RateLimit;
 
   // Secrets
   STORE_ID_SECRET: string;
@@ -27,6 +28,11 @@ export interface Env {
   PAIR_TTL_MS: string;
   ATTEMPT_DEADLINE_MS: string;
   FINISH_POLL_MS: string;
+  // Optional overrides of the per-socket POS limits (LIMITS in shared/protocol.ts); tests use them.
+  POS_REQUESTS_PER_MIN?: string;
+  PAIR_OPEN_BURST?: string;
+  PAIR_OPEN_REFILL_MS?: string;
+  POS_BAN_MS?: string;
 }
 
 export function intVar(value: string | undefined, fallback: number): number {

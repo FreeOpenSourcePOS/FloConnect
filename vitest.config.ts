@@ -22,6 +22,8 @@ export default defineConfig(async () => {
             PAIR_TTL_MS: "60000",
             ATTEMPT_DEADLINE_MS: "60000",
             FINISH_POLL_MS: "400",
+            // Tests open many sessions on one socket (the 11-phone tests); the limit test sends more than this.
+            PAIR_OPEN_BURST: "20",
             MIN_POS_PROTO: "1",
             MIN_POS_VERSION: "1.0.0",
           },

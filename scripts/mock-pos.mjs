@@ -116,13 +116,22 @@ async function onServerRequest(msg) {
   const p = msg.payload;
   switch (msg.type) {
     case "pair.claim": {
+      // The POS enforces its own limits (docs/protocol.md 5.2): open session only, one attempt at a
+      // time (a prompt on screen is never replaced), 3 per code, a daily cap. A refusal is not shown.
+      let commit;
+      try {
+        commit = await crypto2.onClaim({ attemptId: p.attempt_id, deviceId: p.device_id, deviceName: p.device_name, platform: p.platform });
+      } catch (e) {
+        console.log(`refused pair.claim: ${e.message}`);
+        return replyErr(msg.id, "pair_unavailable", 409);
+      }
       attemptId = p.attempt_id;
       revealed = false;
-      const commit = await crypto2.onClaim({ attemptId: p.attempt_id, deviceId: p.device_id, deviceName: p.device_name, platform: p.platform, code });
       console.log(`\nPairing request from "${p.device_name}" (${p.platform}). Waiting for the phone's number...`);
       return reply(msg.id, { commit });
     }
     case "pair.reveal": {
+      if (p.attempt_id !== attemptId) return replyErr(msg.id, "pair_unavailable", 409);
       const r = await crypto2.onReveal(p.attempt_id, p.pka, p.na);
       revealed = true;
       console.log(`\n  NUMBER: ${r.sas}\n  Type "approve" only if the phone shows the same number, else "reject".`);
@@ -164,6 +173,8 @@ async function command(line) {
       const r = await rpc("pair.open", { wrapped_key: q.wrappedKey, key_id: q.keyId, ...(cmd === "pair-all" ? { revoke_all: true } : {}) });
       if (!r.ok) return console.log("pair.open failed", JSON.stringify(r.error));
       code = r.payload.code;
+      crypto2.sessionOpened(r.payload.code, r.payload.expires_at);
+      attemptId = "";
       console.log(`\n  CODE: ${code}   (expires ${new Date(r.payload.expires_at).toLocaleTimeString()})\n  QR:   ${r.payload.qr}&k=${q.k}\n`);
     } else if (cmd === "approve" || cmd === "reject") {
       if (!attemptId || (cmd === "approve" && !revealed)) return console.log("nothing to decide yet");
@@ -253,6 +264,12 @@ function connect() {
   ws.on("close", (code, reason) => {
     clearInterval(pingTimer);
     console.log(`closed ${code} ${reason}`);
+    crypto2.onSocketLost(); // an undecided attempt is over; the code's counters stay
+    attemptId = "";
+    if (code === 4429) {
+      console.log("server said too many requests: not reconnecting for 1 min");
+      return setTimeout(connect, 60_000);
+    }
     if (code === 4426 || code === 4403) {
       console.log(`not reconnecting for ${STOP_MS / 60000} min`);
       return setTimeout(connect, STOP_MS);

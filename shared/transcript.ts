@@ -85,7 +85,6 @@ export const LABEL = {
   wrapAadQr: "wrap",
   wrapAadManual: "wrap2",
   reportAad: "rep1",
-  token: "fc-token",
 } as const;
 
 // ---- pairing code ----
@@ -229,15 +228,6 @@ export async function reportAad(
   query: Record<string, unknown>,
 ): Promise<Bytes> {
   return cat(lp(LABEL.reportAad), lp(storeId), lp(deviceId), lp(kid), lp(rid), lp(await queryHash(query)));
-}
-
-/**
- * Device token secret, derived (so the server stores only hashes):
- * b64u(SHA-256("fc-token" || lp(attempt_secret) || lp(device_id))). Used by the
- * server in the manual route only; clients never compute it.
- */
-export async function manualTokenSecret(attemptSecret: string, deviceId: string): Promise<string> {
-  return b64u(await sha256(cat(utf8(LABEL.token), lp(attemptSecret), lp(deviceId))));
 }
 
 // ---- wire shapes of the crypto fields ----

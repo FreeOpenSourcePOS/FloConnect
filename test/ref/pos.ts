@@ -1,6 +1,7 @@
 // Reference POS side, using Node `crypto` only (what FloCafe's Electron main process has).
 // Test-only: it shows exactly what a POS must compute. Spec: docs/protocol.md.
 import { createCipheriv, createDecipheriv, createECDH, createHash, hkdfSync, randomBytes } from "node:crypto";
+import { LIMITS } from "../../shared/protocol.ts";
 import {
   SIZES,
   b64u,
@@ -86,14 +87,80 @@ export class RefPos {
   }
 
   // ---- manual route ----
+  //
+  // The POS enforces its own pairing limits (docs/protocol.md 5.2). The server's limits mean nothing
+  // against a malicious relay, which could otherwise re-roll its keys until the numbers match:
+  //   1. `pair.claim` is accepted only while the session this POS opened with `pair.open` is live.
+  //   2. One outstanding attempt at a time; a prompt on screen is never replaced.
+  //   3. At most 3 attempts per code, counted here; then the code is burned locally.
+  //   4. At most `LIMITS.posClaimsPerDay` claims in any 24 h, over all codes.
+  //   5. An attempt lives 120 s on this side too, whatever the server says.
+  // A real POS keeps these counters in memory plus a persisted daily log.
+
+  /** Test hook: the clock. */
+  now: () => number = () => Date.now();
+
+  private session: { code: string; expiresAt: number; claims: number } | null = null;
+  private claimLog: number[] = [];
 
   private attempts = new Map<
     string,
-    { deviceId: string; code: string; deviceName: string; platform: string; ecdh: ReturnType<typeof createECDH>; pkb: Bytes; nb: Bytes; ctx: Bytes; revealed?: { pka: Bytes; na: Bytes; t: Bytes } }
+    {
+      deviceId: string;
+      code: string;
+      deviceName: string;
+      platform: string;
+      ecdh: ReturnType<typeof createECDH>;
+      pkb: Bytes;
+      nb: Bytes;
+      ctx: Bytes;
+      deadline: number;
+      revealed?: { pka: Bytes; na: Bytes; t: Bytes };
+    }
   >();
 
-  /** `pair.claim`: make the ephemeral key and nonce, return the commitment (hex). */
-  async onClaim(a: { attemptId: string; deviceId: string; deviceName: string; platform: string; code: string }): Promise<string> {
+  /** Call with the `pair.open` reply: this is the only thing that makes `pair.claim` acceptable. */
+  sessionOpened(code: string, expiresAt: number): void {
+    this.attempts.clear(); // a new session aborts any undecided attempt (the server does the same)
+    this.session = { code, expiresAt, claims: 0 };
+  }
+
+  /** The socket dropped: an undecided attempt is over, but the code's counters and the daily log stay. */
+  onSocketLost(): void {
+    this.attempts.clear();
+  }
+
+  /** Test hook: the 120 s attempt deadline has passed. */
+  expireAttempts(): void {
+    this.attempts.clear();
+  }
+
+  private liveAttempts(): void {
+    const now = this.now();
+    for (const [id, a] of this.attempts) if (a.deadline <= now) this.attempts.delete(id);
+  }
+
+  /** `pair.claim`: check the POS-side limits, make the ephemeral key and nonce, return the commitment (hex). */
+  async onClaim(a: { attemptId: string; deviceId: string; deviceName: string; platform: string }): Promise<string> {
+    const now = this.now();
+    const s = this.session;
+    if (!s || s.expiresAt <= now) {
+      this.session = null;
+      throw new Error("no open pairing session");
+    }
+    if (!/^[0-9a-f]{40}$/.test(a.attemptId) || !a.attemptId.startsWith(this.storeId) || !/^[0-9a-f]{16}$/.test(a.deviceId)) throw new Error("bad claim");
+    this.liveAttempts();
+    if (this.attempts.size > 0) throw new Error("an attempt is already outstanding"); // never replace a prompt on screen
+    if (s.claims >= LIMITS.maxAttemptsPerCode) {
+      this.session = null; // burn the code locally
+      throw new Error("code used up");
+    }
+    this.claimLog = this.claimLog.filter((t) => t > now - 86_400_000);
+    if (this.claimLog.length >= LIMITS.posClaimsPerDay) throw new Error("daily pairing limit reached");
+    s.claims += 1;
+    this.claimLog.push(now);
+
+    const code = s.code; // the POS's own code, never one supplied by the server
     const ecdh = createECDH("prime256v1");
     ecdh.generateKeys();
     const pkb = new Uint8Array(ecdh.getPublicKey());
@@ -103,16 +170,17 @@ export class RefPos {
       host: this.host,
       storeId: this.storeId,
       deviceId: a.deviceId,
-      code: a.code,
+      code,
       deviceName: a.deviceName,
       platform: a.platform,
     });
-    this.attempts.set(a.attemptId, { deviceId: a.deviceId, code: a.code, deviceName: a.deviceName, platform: a.platform, ecdh, pkb, nb, ctx });
+    this.attempts.set(a.attemptId, { deviceId: a.deviceId, code, deviceName: a.deviceName, platform: a.platform, ecdh, pkb, nb, ctx, deadline: now + LIMITS.attemptDeadlineMs });
     return toHex(await commitment(ctx, pkb, nb));
   }
 
   /** `pair.reveal`: accept only the FIRST (pka, Na) per attempt; return (pkb, nb) and the number to show. */
   async onReveal(attemptId: string, pkaB64: string, naB64: string): Promise<{ pkb: string; nb: string; sas: string }> {
+    this.liveAttempts();
     const a = this.attempts.get(attemptId);
     if (!a) throw new Error("unknown attempt");
     if (a.revealed) throw new Error("already revealed");
@@ -126,8 +194,10 @@ export class RefPos {
 
   /** The owner tapped Approve: make K_dev, wrap it under HKDF(ECDH), return the `pair.decision` fields. */
   async approve(attemptId: string): Promise<{ wrappedKey: string; keyId: string }> {
+    this.liveAttempts();
     const a = this.attempts.get(attemptId);
     if (!a?.revealed) throw new Error("not revealed");
+    this.session = null; // approve burns the code (the server does too)
     const kDev = new Uint8Array(randomBytes(SIZES.kDev));
     const kid = await keyId(kDev);
     const z = new Uint8Array(a.ecdh.computeSecret(a.revealed.pka));
@@ -141,6 +211,7 @@ export class RefPos {
 
   reject(attemptId: string): void {
     this.attempts.delete(attemptId);
+    this.session = null; // reject burns the code
   }
 
   // ---- reports ----
