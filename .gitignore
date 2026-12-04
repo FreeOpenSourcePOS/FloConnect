@@ -8,3 +8,4 @@ dist/
 !.dev.vars.example
 .mock-pos.json
 .mock-phone.json
+wrangler.production.toml
