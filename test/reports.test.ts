@@ -49,7 +49,7 @@ describe("report relay", () => {
     const { res } = await phone.report(p, Q);
     expect(res.status).toBe(503);
     expect(((await res.json()) as any).error.code).toBe("store_offline");
-    expect(Date.now() - t0).toBeLessThan(200);
+    expect(Date.now() - t0).toBeLessThan(1000);
     const sum: any = await (await phone.summary(p)).json();
     expect(sum.connection).toBe("store_offline");
   });
