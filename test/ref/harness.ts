@@ -51,9 +51,20 @@ export class TestPos {
     this.sock.ws.addEventListener("message", (e) => void this.onMessage(String(e.data)));
     const r = await this.rpc("hello", HELLO);
     if (!r.ok) throw new Error("hello failed " + JSON.stringify(r));
+    // The real POS pings every 30 s; the test windows are scaled down (OFFLINE_AFTER_MS is 600).
+    this.pinger = setInterval(() => {
+      try {
+        this.sock.send("ping");
+      } catch {
+        // closed
+      }
+    }, 150);
   }
 
+  private pinger?: ReturnType<typeof setInterval>;
+
   close(): void {
+    clearInterval(this.pinger);
     try {
       this.sock.ws.close(1000);
     } catch {
