@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { evictDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { CloseCode } from "../shared/protocol.ts";
-import { call, connectPos, enroll, freshIp, HELLO, sendHello, sleep, stubFor } from "./helpers.ts";
+import { call, connectPos, enroll, freshIp, HELLO, inOneMinute, sendHello, sleep, stubFor } from "./helpers.ts";
 
 async function refused(p: Promise<unknown>): Promise<Response> {
   try {
@@ -26,11 +26,13 @@ describe("POS socket: auth and versioning", () => {
   });
 
   it("answers 429 once an IP piles up failed credentials", async () => {
-    const ip = freshIp();
-    const headers = { Upgrade: "websocket", Authorization: "Bearer nope" };
-    let last = 0;
-    for (let i = 0; i < 25; i++) last = (await call("/v1/pos/connect?proto=1", { headers, ip })).status;
-    expect(last).toBe(429);
+    await inOneMinute(async () => {
+      const ip = freshIp();
+      const headers = { Upgrade: "websocket", Authorization: "Bearer nope" };
+      let last = 0;
+      for (let i = 0; i < 25; i++) last = (await call("/v1/pos/connect?proto=1", { headers, ip })).status;
+      expect(last).toBe(429);
+    });
   });
 
   it("returns 426 on the upgrade when proto is below the minimum", async () => {
@@ -182,7 +184,7 @@ describe("POS socket: one per store, throttle, block", () => {
     const block = (blocked: boolean, token = env.ADMIN_TOKEN) =>
       call("/v1/admin/block", {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({ store_id, blocked }),
       });
 

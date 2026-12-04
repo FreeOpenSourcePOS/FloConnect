@@ -1,6 +1,6 @@
 # FloConnect — design (v1)
 
-Status: proposal, 2026-12-04. FloConnect is a new repo: a Cloudflare-only bridge between Flo POS desktop apps (FloCafe first; FloRetail and FloSalon later) and outside clients (RevFlo first). FloAdmin stays telemetry-only and is not involved.
+Status: implemented (v1), 2026-12-04. FloConnect is a Cloudflare-only bridge between Flo POS desktop apps (FloCafe first; FloRetail and FloSalon later) and outside clients (RevFlo first). FloAdmin stays telemetry-only and is not involved.
 
 Ground rules (owner decisions): Cloudflare only (Workers, Durable Objects with WebSocket hibernation and SQLite, D1, R2, static assets), no Node adapter. No backward compatibility: a protocol version is sent and old peers are told to update. Lowest possible bill: no polling, no app-level heartbeats, no report data stored. FloAdmin is out of scope.
 
@@ -104,17 +104,17 @@ Reply timeout is 15 s (`pos_timeout`, 504), the same as the gateway. Report requ
 
 **DO SQLite (per store)**
 ```sql
-meta(k TEXT PRIMARY KEY, v TEXT);           -- cred_hash, proto, app_version, generation, blocked, created_at
-profile(id INTEGER PRIMARY KEY CHECK(id=1), json TEXT, updated_at INTEGER); -- name, currency, locale, tz
+meta(k TEXT PRIMARY KEY, v TEXT);           -- store_id, cred_hash, product, name, proto, app_version, generation, blocked, created_at, host, last_connect_ms, ban_until, claim_win, claim_n
+profile(id INTEGER PRIMARY KEY CHECK(id=1), json TEXT, updated_at INTEGER); -- name, currency, symbol, locale, timezone, business_day_start
 devices(device_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, name TEXT, platform TEXT,
-        app_version TEXT, created_at INTEGER, last_used_day TEXT, revoked_at INTEGER);
+        app_version TEXT, key_id TEXT, created_at INTEGER, last_used_day TEXT, revoked_at INTEGER);
 pairing(id INTEGER PRIMARY KEY CHECK(id=1), code_hash TEXT, qr_secret_hash TEXT, qr_wrapped_key TEXT, key_id TEXT,
         attempts INTEGER, expires_at INTEGER);      -- one session; wrapped keys are ciphertext only
 attempt(id INTEGER PRIMARY KEY CHECK(id=1), attempt_id TEXT, secret_hash TEXT, device_id TEXT, device_name TEXT, platform TEXT,
-        commit_hex TEXT, state TEXT, deadline INTEGER); -- one active attempt; keys and nonces are not stored
+        app_version TEXT, commit_hex TEXT, state TEXT, deadline INTEGER, wrapped_key TEXT, key_id TEXT); -- one active attempt; ephemeral keys and nonces are not stored
 audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, device_id TEXT);  -- capped to 100 rows
 ```
-`last_used_day` is written at most once per day per device, which limits row writes. The socket's `serializeAttachment` holds only `{proto, connected_at}`.
+`last_used_day` is written at most once per day per device, which limits row writes. The socket's `serializeAttachment` holds `{proto, connected_at, hello, dead}`.
 
 **D1 (global directory)**
 ```sql
@@ -192,7 +192,7 @@ Real risk is behaviour, not volume: a reconnect loop, a polling client, or a cha
 - Send `proto` and app version in `hello`. Show the update message on `4426`. No connection in Offline or Demo mode (same rule as the gateway). Owner-facing opt-in toggle for sharing reports.
 - Update `docs/reference/gateway-protocol.md` cross-links and add `docs/reference/connect-protocol.md`.
 
-**RevFlo** (this repo)
+**RevFlo** (RevFlo repository)
 - `www/js/api.js:38` `BASE` stops being a constant: it becomes the per-store `origin` (default `https://connect.flo.best/api`), no redirects followed, token sent only to that origin. Add the `X-Flo-Proto` header. Redeem body at `:917` adds `device_name` (QR route); add `claim`, `reveal` and `finish` calls for the manual route. Summary (`:1035`) and `live/report` (`:1072`) paths stay unchanged. `api.js` maps by HTTP status, not by these code strings: 401 at `:675`, 503/504/408 at `:718` (error code `pos_offline_or_timeout`, `:51`), and `pos_update_required`/`app_update_required` at `:753-754`. Check `store_offline` and `device_revoked` hit those paths, and add the `store_offline` copy in `www/js/i18n`.
 - New `www/js/crypto.js` (WebCrypto: AES-GCM, HKDF, ECDH P-256, SHA-256): parse `k=` from the QR, or run the commit/reveal/SAS steps for the manual code and derive `W` from ECDH, unwrap `wrapped_key`, store `K_dev` in secure storage with the token, send `X-Flo-Rid`, verify AAD and decrypt each report before `report-contract.js` validation; purge on 401. Confirm `crypto.subtle` (P-256 ECDH, HKDF) works in the Capacitor WebViews on iOS and Android.
 - `www/js/pages/pair.js`: parse the `flo://pair?…` QR (jsQR already bundled) and a manual flow: 8-character code input, then the 6-digit number screen ("Approve on the POS only if it shows the same number"), then a wait with cancel. Add Settings > Advanced **Server URL** (default `https://connect.flo.best`, https-only), and a confirm dialog when the QR `h=` differs from both the default and the saved field. Persist `generation`/`key_id` from the redeem response (result `:274`, saved `:341-342`). Unchanged: report cache, `report-contract.js` validation, and the no-polling behaviour.

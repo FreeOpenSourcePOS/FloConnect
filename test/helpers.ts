@@ -21,6 +21,7 @@ export async function enroll(ip?: string): Promise<EnrollReply> {
   const res = await call("/v1/enroll", {
     method: "POST",
     ip,
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ proto: PROTO, product: "flocafe", app_version: "1.2.3", name: "Test Cafe" }),
   });
   if (res.status !== 201) throw new Error(`enroll failed: ${res.status} ${await res.text()}`);
@@ -49,6 +50,18 @@ export interface TestSocket {
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/** Retries once when a fixed one-minute Workers rate-limit window straddles a clock minute boundary. */
+export async function inOneMinute(check: () => Promise<void>): Promise<void> {
+  for (let i = 0; ; i++) {
+    const start = Math.floor(Date.now() / 60_000);
+    try {
+      return await check();
+    } catch (e) {
+      if (i >= 2 || start === Math.floor(Date.now() / 60_000)) throw e;
+    }
+  }
 }
 
 /** Opens the POS socket. Throws the HTTP response if the upgrade is refused. */

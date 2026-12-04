@@ -8,7 +8,6 @@ compatibility_date = "2026-08-01"
 # Static landing page. Only API paths run the Worker; page loads cost nothing.
 [assets]
 directory = "./public"
-binding = "ASSETS"
 run_worker_first = ["/healthz", "/v1/*", "/api/*"]
 
 [vars]

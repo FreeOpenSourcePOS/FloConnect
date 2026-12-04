@@ -1,0 +1,352 @@
+import { evictDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { describe, expect, it } from "vitest";
+import worker, { normalizeIpKey } from "../src/worker.ts";
+import { call, connectPos, doSql, enroll, expireAttempt, freshIp, HELLO, inDo, inOneMinute, sendHello, sleep, stubFor } from "./helpers.ts";
+import { Phone, TestPos } from "./ref/harness.ts";
+
+const JSON_CT = { "Content-Type": "application/json" };
+
+describe("audit regressions: concurrency & pairing state machine (H1-H4, M1-M2, M8)", () => {
+  it("H1: concurrent pair.open calls leave one valid session and no orphaned D1 rows", async () => {
+    const pos = await TestPos.start();
+    const q1 = await pos.crypto.openQr();
+    const q2 = await pos.crypto.openQr();
+
+    const [r1, r2] = await inDo(pos.storeId, async (instance) => {
+      const ws = (instance.ctx.getWebSockets() as WebSocket[])[0]!;
+      return Promise.all([
+        instance.onPairOpen(ws, "open-1", { wrapped_key: q1.wrappedKey, key_id: q1.keyId }),
+        instance.onPairOpen(ws, "open-2", { wrapped_key: q2.wrappedKey, key_id: q2.keyId }),
+      ]);
+    });
+
+    // The earlier call is superseded cleanly; the latest call wins and matches DO + D1.
+    expect(r1.ok).toBe(false);
+    expect(r1.error.code).toBe("pair_unavailable");
+    expect(r2.ok).toBe(true);
+    await sleep(30); // let waitUntil D1 cleanup settle
+    const d1Rows = await env.DB.prepare("SELECT code_hash FROM pairing_codes WHERE store_id = ?1").bind(pos.storeId).all();
+    expect(d1Rows.results).toHaveLength(1);
+    const doRows = await doSql(pos.storeId, "SELECT code_hash, key_id FROM pairing WHERE id = 1");
+    expect(doRows).toHaveLength(1);
+    expect(doRows[0].code_hash).toBe((d1Rows.results[0] as any).code_hash);
+    expect(doRows[0].key_id).toBe(q2.keyId);
+    pos.close();
+  });
+
+  it("H2: hello reply includes active delivered devices so a reconnecting POS can reconcile missed QR pairings", async () => {
+    const pos = await TestPos.start();
+    const { qr } = await pos.openPairing();
+    pos.close();
+    await sleep(50);
+
+    // Phone scans QR while POS is offline (device.event cannot be delivered).
+    const phone = new Phone();
+    const paired = await phone.pairByQr(qr);
+
+    await sleep(450); // reconnect throttle
+    const sock = await connectPos(pos.credential);
+    const hello = await sendHello(sock);
+    expect(hello.ok).toBe(true);
+    expect(Array.isArray(hello.payload.devices)).toBe(true);
+    expect(hello.payload.devices).toHaveLength(1);
+    expect(hello.payload.devices[0]).toMatchObject({
+      device_id: paired.deviceId,
+      key_id: paired.keyId,
+    });
+    sock.ws.close(1000);
+  });
+
+  it("H3: devices.list hides pending approvals, sweeps expired ones, notifies POS, and frees the slot", async () => {
+    const pos = await TestPos.start();
+    const { code } = await pos.openPairing();
+    await new Phone().startManual(code);
+    await pos.waitSas();
+    await pos.decide(true);
+
+    // Before delivery: not listed as an active delivered device yet.
+    const before = await pos.rpc("devices.list", {});
+    expect(before.payload.devices).toEqual([]);
+
+    // Past deadline: devices.list sweeps it, emits revoked event, and deletes the pending device row.
+    await expireAttempt(pos.storeId);
+    const after = await pos.rpc("devices.list", {});
+    expect(after.payload.devices).toEqual([]);
+    await sleep(20);
+    expect(pos.events.some((e) => e.kind === "revoked")).toBe(true);
+    expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM devices")).toEqual([{ n: 0 }]);
+    expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM attempt")).toEqual([{ n: 0 }]);
+    pos.close();
+  });
+
+  it("H4: pair.open(revoke_all) and device.revoke clear an undelivered approved attempt so new claims work immediately", async () => {
+    const pos = await TestPos.start();
+    const { code } = await pos.openPairing();
+    await new Phone().startManual(code);
+    await pos.waitSas();
+    await pos.decide(true);
+
+    const fresh = await pos.openPairing(true);
+    const claimRes = await new Phone().post("/pairing/claim", {
+      code: fresh.code,
+      device_name: "Fresh Phone",
+      platform: "ios",
+      app_version: "1.0.0",
+    });
+    expect(claimRes.status).toBe(200);
+    pos.close();
+  });
+
+  it("M1: offline claims do not consume hourly store quota, and actual claims hit 429 after 10/hour with dynamic Retry-After", async () => {
+    const pos = await TestPos.start();
+    const { code } = await pos.openPairing();
+    pos.close();
+    await sleep(50);
+
+    // 11 offline claims must all get 503, never burning the 10/hour claim budget.
+    for (let i = 0; i < 11; i++) {
+      const res = await new Phone().post("/pairing/claim", { code, device_name: "P", platform: "ios", app_version: "1" });
+      expect(res.status).toBe(503);
+    }
+
+    // Reconnect and send 10 real claims across fresh codes; the 11th must return 429 with dynamic Retry-After.
+    await sleep(450);
+    await pos.connect();
+    for (let i = 0; i < 10; i++) {
+      const s = await pos.openPairing();
+      const res = await new Phone().post("/pairing/claim", { code: s.code, device_name: "P", platform: "ios", app_version: "1" });
+      expect(res.status).toBe(200);
+    }
+    const extra = await pos.openPairing();
+    const limited = await new Phone().post("/pairing/claim", { code: extra.code, device_name: "P", platform: "ios", app_version: "1" });
+    expect(limited.status).toBe(429);
+    const retryAfter = Number(limited.headers.get("Retry-After"));
+    expect(retryAfter).toBeGreaterThan(0);
+    expect(retryAfter).toBeLessThanOrEqual(3600);
+    pos.close();
+  });
+
+  it("M2: 4 in-flight reports do not starve manual pairing claim or reveal", async () => {
+    const pos = await TestPos.start({ reports: "silent" });
+    const { qr } = await pos.openPairing();
+    const p1 = await new Phone().pairByQr(qr);
+    const { code } = await pos.openPairing();
+
+    const inflight = Array.from({ length: 4 }, () => new Phone().report(p1, { view: "sales" }));
+    await sleep(30);
+
+    const claim = await new Phone().post("/pairing/claim", { code, device_name: "P2", platform: "ios", app_version: "1" });
+    expect(claim.status).toBe(200);
+    await Promise.all(inflight);
+    pos.close();
+  });
+
+  it("M8: waitForDecision cleans up waiters map entries when a long poll times out", async () => {
+    const pos = await TestPos.start();
+    const { code } = await pos.openPairing();
+    const m = await new Phone().startManual(code);
+
+    const res = await m.finishOnce();
+    expect(res.status).toBe(408);
+    expect(((await res.json()) as any).error.final).toBe(false);
+
+    const waiterCount = await inDo(pos.storeId, (instance) => instance.waiters.size);
+    expect(waiterCount).toBe(0);
+    pos.close();
+  });
+
+  it("concurrent redeem, claim, and reveal each allow exactly one winner", async () => {
+    const pos = await TestPos.start();
+    // Concurrent QR redeem
+    const { qr } = await pos.openPairing();
+    const u = new URL(qr.replace("flo://", "https://x/"));
+    const bodyQr = { store_id: u.searchParams.get("s"), p: u.searchParams.get("p"), device_name: "P", platform: "ios", app_version: "1" };
+    const [r1, r2] = await Promise.all([new Phone().post("/pairing/redeem", bodyQr), new Phone().post("/pairing/redeem", bodyQr)]);
+    expect([r1.status, r2.status].sort()).toEqual([200, 404]);
+
+    // Concurrent manual claim
+    const { code } = await pos.openPairing();
+    const bodyClaim = { code, device_name: "P", platform: "ios", app_version: "1" };
+    const [c1, c2] = await Promise.all([new Phone().post("/pairing/claim", bodyClaim), new Phone().post("/pairing/claim", bodyClaim)]);
+    expect([c1.status, c2.status].sort()).toEqual([200, 404]);
+    const won: any = await (c1.status === 200 ? c1 : c2).json();
+
+    // Concurrent manual reveal
+    const bodyReveal = { attempt_id: won.attempt_id, attempt_secret: won.attempt_secret, pka: "B" + "A".repeat(86), na: "A".repeat(22) };
+    const [v1, v2] = await Promise.all([new Phone().post("/pairing/reveal", bodyReveal), new Phone().post("/pairing/reveal", bodyReveal)]);
+    expect([v1.status, v2.status].sort()).toEqual([200, 404]);
+    pos.close();
+  });
+
+  it("an active pairing session survives DO eviction (hibernation)", async () => {
+    const pos = await TestPos.start();
+    const { qr } = await pos.openPairing();
+    await evictDurableObject(stubFor(pos.storeId));
+    const paired = await new Phone().pairByQr(qr);
+    expect(paired.storeId).toBe(pos.storeId);
+    pos.close();
+  });
+});
+
+describe("audit regressions: security, blocking, socket lifecycle & hygiene (H5, M3-M6, M9, L1-L4)", () => {
+  it("H5: normalizeIpKey buckets IPv6 to /64 and preserves IPv4 and IPv4-mapped IPv6", () => {
+    expect(normalizeIpKey("2001:db8::1")).toBe("2001:0db8:0000:0000::/64");
+    expect(normalizeIpKey("2001:0DB8:0:0:abcd:1234::99")).toBe("2001:0db8:0000:0000::/64");
+    expect(normalizeIpKey("2001:db8:0:1::1")).toBe("2001:0db8:0000:0001::/64");
+    expect(normalizeIpKey("::ffff:192.0.2.1")).toBe("192.0.2.1");
+    expect(normalizeIpKey("::ffff:c000:0202")).toBe("192.0.2.2");
+    expect(normalizeIpKey("fe80::1%eth0")).toBe("fe80:0000:0000:0000::/64");
+    expect(normalizeIpKey("203.0.113.5")).toBe("203.0.113.5");
+    expect(normalizeIpKey("")).toBe("unknown");
+  });
+
+  it("H5: IPv6 host rotation within one /64 still hits ENROLL_LIMITER (3/min)", async () => {
+    await inOneMinute(async () => {
+      const prefix = `2001:db8:cafe:${Math.floor(Math.random() * 0xffff).toString(16)}`;
+      const payload = JSON.stringify({ proto: 1, product: "flocafe", app_version: "1.2.3", name: "Cafe" });
+      for (let i = 1; i <= 3; i++) {
+        const res = await call("/v1/enroll", { method: "POST", ip: `${prefix}::${i}`, headers: JSON_CT, body: payload });
+        expect(res.status).toBe(201);
+      }
+      const fourth = await call("/v1/enroll", { method: "POST", ip: `${prefix}:abcd::9999`, headers: JSON_CT, body: payload });
+      expect(fourth.status).toBe(429);
+    });
+  });
+
+  it("H5/L2: /v1/admin/block enforces JSON Content-Type, rejects Origin, and returns 413 on oversize body", async () => {
+    const auth = { Authorization: `Bearer ${env.ADMIN_TOKEN}` };
+    expect((await call("/v1/admin/block", { method: "POST", headers: auth, body: "{}" })).status).toBe(415);
+    expect((await call("/v1/admin/block", { method: "POST", headers: { ...auth, ...JSON_CT, Origin: "https://evil.example" }, body: "{}" })).status).toBe(403);
+    expect((await call("/v1/admin/block", { method: "POST", headers: { ...auth, ...JSON_CT }, body: "x".repeat(5000) })).status).toBe(413);
+  });
+
+  it("M3 & M4: blocked stores return 401 for fake tokens and refuse finish/deliver", async () => {
+    const pos = await TestPos.start();
+    const { code } = await pos.openPairing();
+    const m = await new Phone().startManual(code);
+    await pos.waitSas();
+    await pos.decide(true);
+
+    const blockRes = await call("/v1/admin/block", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}`, ...JSON_CT },
+      body: JSON.stringify({ store_id: pos.storeId, blocked: true }),
+    });
+    expect(blockRes.status).toBe(200);
+
+    // M3: unauthenticated fake token gets 401 (does not leak 403 store_blocked).
+    const fakeToken = `flo_dv_${pos.storeId}_${"0".repeat(16)}_${"A".repeat(43)}`;
+    const probe = await new Phone().api(`/stores/${pos.storeId}/summary`, {}, fakeToken);
+    expect(probe.status).toBe(401);
+
+    // M4: approved attempt is cleared and finish cannot mint a device token.
+    const fin = await m.finishOnce();
+    expect(fin.status).toBe(404);
+    expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM devices")).toEqual([{ n: 0 }]);
+  });
+
+  it("M5: malformed or binary POS frame marks socket dead immediately so liveSocket() returns null", async () => {
+    const pos = await TestPos.start();
+    pos.sock.send("{not valid json");
+    expect((await pos.sock.closed).code).toBe(1008);
+    expect(await stubFor(pos.storeId).connection()).toBe("store_offline");
+  });
+
+  it("M6: pairing pre-auth limit does not starve POS connects or authenticated store routes on the same IP", async () => {
+    const pos = await TestPos.start();
+    const { qr } = await pos.openPairing();
+    const paired = await new Phone().pairByQr(qr);
+    await inOneMinute(async () => {
+      const phone = new Phone(freshIp());
+
+      // Exhaust the "pair" scope on this IP.
+      const statuses = await Promise.all(
+        Array.from({ length: 130 }, () =>
+          phone.post("/pairing/finish", { attempt_id: pos.storeId + "0".repeat(16), attempt_secret: "A".repeat(43) }).then((r) => r.status),
+        ),
+      );
+      expect(statuses).toContain(429);
+
+      // The "api" scope on the exact same IP still works cleanly.
+      const sum = await phone.summary(paired);
+      expect(sum.status).toBe(200);
+    });
+    pos.close();
+  });
+
+  it("M9: onHello self-heals a missing D1 stores row", async () => {
+    const e = await enroll();
+    await env.DB.prepare("DELETE FROM stores WHERE store_id = ?1").bind(e.store_id).run();
+    const sock = await connectPos(e.credential);
+    expect((await sendHello(sock)).ok).toBe(true);
+    const row = await env.DB.prepare("SELECT store_id, product, last_connect_at FROM stores WHERE store_id = ?1")
+      .bind(e.store_id)
+      .first<{ store_id: string; product: string; last_connect_at: number }>();
+    expect(row?.store_id).toBe(e.store_id);
+    expect(row?.last_connect_at).toBeGreaterThan(0);
+    sock.ws.close(1000);
+  });
+
+  it("L1-L4: preflight headers, Allow on 405, sanitized POS 426, array profile rejected, missing secrets handled", async () => {
+    // L1: preflight carries HSTS & nosniff
+    const pre = await call("/api/pairing/claim", { method: "OPTIONS", headers: { Origin: "capacitor://localhost" } });
+    expect(pre.status).toBe(204);
+    expect(pre.headers.get("Strict-Transport-Security")).toBeTruthy();
+    expect(pre.headers.get("X-Content-Type-Options")).toBe("nosniff");
+
+    // L2: storesRoute 405 includes Allow header
+    const pos = await TestPos.start();
+    const { qr } = await pos.openPairing();
+    const phone = new Phone();
+    const paired = await phone.pairByQr(qr);
+    const wrongMethod = await phone.api(`/stores/${paired.storeId}/summary`, { method: "POST" }, paired.token);
+    expect(wrongMethod.status).toBe(405);
+    expect(wrongMethod.headers.get("Allow")).toBe("GET");
+
+    // L2: POS cannot spoof 426 app_update_required or device_revoked via report.get error
+    pos.rawReport = () => ({ ok: false, code: "app_update_required", status: 426 });
+    const spoofed = await phone.report(paired, { view: "sales" });
+    expect(spoofed.res.status).toBe(502);
+    expect(((await spoofed.res.json()) as any).error.code).toBe("bad_reply");
+    pos.close();
+
+    // L2: array profile rejected in hello
+    const e = await enroll();
+    const sock = await connectPos(e.credential);
+    const badHello = await sendHello(sock, { ...HELLO, profile: [] });
+    expect(badHello.ok).toBe(false);
+    expect(badHello.error.code).toBe("bad_request");
+    sock.ws.close(1000);
+
+    // L4: missing STORE_ID_SECRET returns clean 500 JSON (and /healthz still returns 200)
+    const badEnv = { ...env, STORE_ID_SECRET: "", ADMIN_TOKEN: undefined };
+    const h = await worker.fetch(new Request("https://connect.test/healthz"), badEnv as any);
+    expect(h.status).toBe(200);
+    const r500 = await worker.fetch(
+      new Request("https://connect.test/v1/enroll", { method: "POST", headers: JSON_CT, body: "{}" }),
+      badEnv as any,
+    );
+    expect(r500.status).toBe(500);
+    expect(((await r500.json()) as any).error.code).toBe("internal");
+
+    // Missing ADMIN_TOKEN returns 404
+    const noAdminEnv = { ...env, ADMIN_TOKEN: undefined };
+    const r404 = await worker.fetch(
+      new Request("https://connect.test/v1/admin/block", { method: "POST", headers: JSON_CT, body: "{}" }),
+      noAdminEnv as any,
+    );
+    expect(r404.status).toBe(404);
+  });
+
+  it("sweep removes revoked devices older than 30 days", async () => {
+    const pos = await TestPos.start();
+    const { qr } = await pos.openPairing();
+    const paired = await new Phone().pairByQr(qr);
+    await pos.rpc("device.revoke", { device_id: paired.deviceId });
+    await doSql(pos.storeId, "UPDATE devices SET revoked_at = 1 WHERE device_id = ?", paired.deviceId);
+    await pos.rpc("devices.list", {});
+    expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM devices")).toEqual([{ n: 0 }]);
+    pos.close();
+  });
+});

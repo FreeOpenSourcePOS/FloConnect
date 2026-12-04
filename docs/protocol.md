@@ -29,20 +29,21 @@ HTTP errors are `{ "error": { "code", "message", ["min_version"], ["final"] }, "
 | 409 | `pair_rejected` | the owner rejected the phone |
 | 409 | `device_limit` | 10 active phones already |
 | 413 | `payload_too_large` | request body over 4 KiB |
+| 415 | `bad_request` | missing `Content-Type: application/json` on non-browser `/v1/*` POST routes |
 | 426 | `pos_update_required` / `app_update_required` | protocol too old; carries `min_version` |
 | 429 | `rate_limited` | with `Retry-After` (seconds) |
-| 429 | `busy` | 4 requests already in flight to the POS (report) |
+| 429 | `busy` | 4 report requests already in flight to the POS |
 | 502 | `bad_reply` / `reply_too_large` | the POS answered with something invalid, or over 1 MiB |
 | 503 | `store_offline` | no live POS socket |
 | 504 | `pos_timeout` | the POS did not answer in 15 s |
 
-A failed POS reply (`ok:false`) with no `error` object is treated as `bad_reply` (502). Any other `code` on a report is a POS error passed through in clear (status 400-599; a POS-sent 401 or 403 is turned into 502 so it cannot make the app purge its token).
+A failed POS reply (`ok:false`) with no `error` object is treated as `bad_reply` (502). Any other `code` on a report is a POS error passed through in clear (status 400-599; a POS-sent 401, 403 or 426 is turned into 502 and reserved relay codes such as `device_revoked`, `store_blocked`, `app_update_required`, `pos_update_required` or `unauthorized` become `bad_reply` so a POS cannot make the app purge its token or spoof an update/block).
 
-RevFlo today maps by HTTP status: 401 purge, 404 invalid code, 429 with `Retry-After`, 503/504/408 "offline or timeout", 409 "POS busy". Note `busy` is 429 here (design section 3), not 409.
+RevFlo parses both HTTP status and `error.code` (`device_revoked`, `store_offline`, `store_blocked`, `busy`, `pair_rejected`, `pair_timeout`, `device_limit`, `pos_update_required`, `app_update_required`). Note `busy` is 429 here (design section 3), not 409.
 
 ## 2. Enrolment (POS, HTTP)
 
-`POST /v1/enroll` `{ "proto":1, "product":"flocafe", "app_version":"1.2.3", "name":"Cafe" }` (body at most 4 KiB) → `201 { "store_id", "credential":"flo_cn_<store_id>_<43 b64u>" }`, shown once. Errors: 400, 426, `503 enrol_capped` (with `Retry-After`), 429.
+`POST /v1/enroll` with `Content-Type: application/json` (no browser `Origin` header) and body `{ "proto":1, "product":"flocafe", "app_version":"1.2.3", "name":"Cafe" }` (at most 4 KiB) → `201 { "store_id", "credential":"flo_cn_<store_id>_<43 b64u>" }`, shown once. Errors: 400, 403 (cross-origin), 413, 415, 426, `503 enrol_capped` (with `Retry-After`), 429.
 
 ## 3. POS WebSocket
 
@@ -60,7 +61,7 @@ Envelope: request `{ "v":1, "id":"<1-64 chars>", "type", "payload" }`; reply `{ 
 
 | `type` | payload | reply payload |
 | --- | --- | --- |
-| `hello` (first, required) | `{ proto, app, app_version, report_contract:[1], profile:{ name, currency, symbol, locale, timezone, business_day_start } }` | `{ server_time, min_proto }`. Old `proto`: error reply (426) then close `4426` |
+| `hello` (first, required) | `{ proto, app, app_version, report_contract:[1], profile:{ name, currency, symbol, locale, timezone, business_day_start } }` | `{ server_time, min_proto, devices:[...] }`. Old `proto`: error reply (426) then close `4426` |
 | `pair.open` | `{ wrapped_key, key_id, revoke_all?:bool }` | `{ code, qr, expires_at }` |
 | `pair.decision` | `{ attempt_id, approve:bool, wrapped_key?, key_id? }` | `{ ok:true }` |
 | `devices.list` | `{}` | `{ devices:[{ device_id, name, platform, key_id, created_at, last_used_day }] }` (active only) |
@@ -82,6 +83,8 @@ Errors in replies use the codes above (`bad_request`, `not_ready` before `hello`
 | `device.event` | `{ kind:"paired"\|"revoked", device:{ device_id, name, platform, key_id, created_at, last_used_day } }` | none needed |
 
 The POS reply timeout is 15 s. On `device.event paired` from the **QR** route the POS binds the pending `K_dev` with that `key_id` to `device.device_id`. On `revoked` it **deletes** that device's `K_dev`.
+
+**Reconnect reconciliation (normative).** `device.event` is fire-and-forget and is not delivered while the POS socket is offline or reconnecting. On every reconnect, once `hello` succeeds, the POS MUST reconcile its local `K_dev` map against the active device list (using `hello` reply `devices` or an immediate `devices.list` call): bind any pending QR key whose `key_id` appears for a new `device_id`, and delete any local key whose `device_id` is no longer active (subject to a short grace period for an in-flight manual approval).
 
 ## 4. Phone HTTP API
 
@@ -120,6 +123,8 @@ Common fields: `device_name` 1-64 chars without control characters; `platform` 2
 - `404 pair_unavailable`: unknown or ended attempt.
 
 The phone then derives `W` and unwraps (6.2); on any failure it calls `DELETE …/device` and discards everything.
+
+**Single-delivery semantics (`redeem` and `finish`).** Because the server never stores plaintext device tokens, `redeem` and `finish` burn the session/attempt as soon as the `200` bundle is minted. If the network drops after the server commits and before the phone receives the `200` response, a retry returns `404 pair_unavailable` and the phone remains unpaired while the store holds an unused device entry (`last_used_day: null`). The owner can pair again with a fresh code/QR and revoke the unused entry from the POS device list.
 
 ### `GET /api/stores/{store_id}/summary`
 

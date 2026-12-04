@@ -191,6 +191,8 @@ export interface HelloPayload {
 export interface HelloReply {
   server_time: number;
   min_proto: number;
+  /** Active paired devices, so a reconnecting POS can reconcile missed `device.event` frames. */
+  devices?: DeviceInfo[];
 }
 
 export interface EnrollRequest {

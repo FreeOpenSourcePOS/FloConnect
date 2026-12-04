@@ -4,7 +4,6 @@ import type { StoreRoom } from "./store-room.ts";
 export interface Env {
   STORE_ROOM: DurableObjectNamespace<StoreRoom>;
   DB: D1Database;
-  ASSETS: Fetcher;
   ENROLL_LIMITER: RateLimit;
   AUTH_FAIL_LIMITER: RateLimit;
   CLAIM_LIMITER: RateLimit;

@@ -358,8 +358,13 @@ describe("finding 8: bodies are read as a stream and cut at 4 KiB", () => {
 
   it("the same for enrolment", async () => {
     const s = chunked(4000);
-    const res = await call("/v1/enroll", { method: "POST", body: s.body, duplex: "half" } as RequestInit);
-    expect(res.status).toBe(400);
+    const res = await call("/v1/enroll", {
+      method: "POST",
+      body: s.body,
+      duplex: "half",
+      headers: { "Content-Type": "application/json" },
+    } as RequestInit);
+    expect(res.status).toBe(413);
     expect(s.pulled()).toBeLessThan(100);
   });
 
