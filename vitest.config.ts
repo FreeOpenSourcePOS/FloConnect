@@ -8,6 +8,8 @@ export default defineConfig(async () => {
       cloudflareTest({
         wrangler: { configPath: "./wrangler.toml" },
         miniflare: {
+          // Test-only: the reference POS uses node:crypto. The deployed Worker does not need it.
+          compatibilityFlags: ["nodejs_compat"],
           bindings: {
             TEST_MIGRATIONS: migrations,
             STORE_ID_SECRET: "test-store-id-secret",

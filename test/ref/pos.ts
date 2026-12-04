@@ -1,0 +1,157 @@
+// Reference POS side, using Node `crypto` only (what FloCafe's Electron main process has).
+// Test-only: it shows exactly what a POS must compute. Spec: docs/protocol.md.
+import { createCipheriv, createDecipheriv, createECDH, createHash, hkdfSync, randomBytes } from "node:crypto";
+import {
+  SIZES,
+  b64u,
+  canonicalQuery,
+  commitment,
+  fromB64u,
+  keyId,
+  pairCtx,
+  reportAad,
+  sas,
+  toHex,
+  transcriptHash,
+  utf8,
+  wrapAadManual,
+  wrapAadQr,
+  wrapSaltQr,
+  type Bytes,
+} from "../../shared/transcript.ts";
+
+function gcmSeal(key: Bytes, plaintext: Bytes, aad: Bytes): { nonce: Bytes; sealed: Bytes } {
+  const nonce = randomBytes(SIZES.nonceGcm);
+  const c = createCipheriv("aes-256-gcm", key, nonce);
+  c.setAAD(aad);
+  const sealed = Buffer.concat([c.update(plaintext), c.final(), c.getAuthTag()]);
+  return { nonce: new Uint8Array(nonce), sealed: new Uint8Array(sealed) };
+}
+
+export function gcmOpen(key: Bytes, nonce: Bytes, sealed: Bytes, aad: Bytes): Bytes {
+  const d = createDecipheriv("aes-256-gcm", key, nonce);
+  d.setAAD(aad);
+  d.setAuthTag(sealed.slice(sealed.length - 16));
+  return new Uint8Array(Buffer.concat([d.update(sealed.slice(0, sealed.length - 16)), d.final()]));
+}
+
+/** What the POS remembers per paired device. */
+export interface DeviceKey {
+  kDev: Bytes;
+  keyId: string;
+}
+
+export class RefPos {
+  /** K_dev by device_id (after pairing completes) and by key_id (before the device_id is known). */
+  readonly keys = new Map<string, DeviceKey>();
+  readonly pendingByKid = new Map<string, DeviceKey>();
+
+  constructor(
+    readonly storeId: string,
+    readonly host: string,
+    readonly proto = 1,
+  ) {}
+
+  // ---- QR route ----
+
+  /** Makes K_dev and P, wraps K_dev under P. `qrSuffix` is appended to the server's `qr` as `&k=...`. */
+  async openQr(): Promise<{ wrappedKey: string; keyId: string; k: string }> {
+    const kDev = new Uint8Array(randomBytes(SIZES.kDev));
+    const p = new Uint8Array(randomBytes(SIZES.pSecret));
+    const kid = await keyId(kDev);
+    const w = new Uint8Array(hkdfSync("sha256", p, wrapSaltQr(this.storeId, kid), "floconnect-wrap-v1", 32));
+    const { nonce, sealed } = gcmSeal(w, kDev, wrapAadQr(this.storeId, kid));
+    this.pendingByKid.set(kid, { kDev, keyId: kid });
+    return { wrappedKey: b64u(new Uint8Array([...nonce, ...sealed])), keyId: kid, k: b64u(p) };
+  }
+
+  /** Binds the pending K_dev to the device the server reported in `device.event`. */
+  bindQrDevice(deviceId: string, kid: string): void {
+    const k = this.pendingByKid.get(kid);
+    if (!k) throw new Error("unknown key_id");
+    this.keys.set(deviceId, k);
+    this.pendingByKid.delete(kid);
+  }
+
+  // ---- manual route ----
+
+  private attempts = new Map<
+    string,
+    { deviceId: string; code: string; deviceName: string; platform: string; ecdh: ReturnType<typeof createECDH>; pkb: Bytes; nb: Bytes; ctx: Bytes; revealed?: { pka: Bytes; na: Bytes; t: Bytes } }
+  >();
+
+  /** `pair.claim`: make the ephemeral key and nonce, return the commitment (hex). */
+  async onClaim(a: { attemptId: string; deviceId: string; deviceName: string; platform: string; code: string }): Promise<string> {
+    const ecdh = createECDH("prime256v1");
+    ecdh.generateKeys();
+    const pkb = new Uint8Array(ecdh.getPublicKey());
+    const nb = new Uint8Array(randomBytes(SIZES.nonceSas));
+    const ctx = pairCtx({
+      proto: this.proto,
+      host: this.host,
+      storeId: this.storeId,
+      deviceId: a.deviceId,
+      code: a.code,
+      deviceName: a.deviceName,
+      platform: a.platform,
+    });
+    this.attempts.set(a.attemptId, { deviceId: a.deviceId, code: a.code, deviceName: a.deviceName, platform: a.platform, ecdh, pkb, nb, ctx });
+    return toHex(await commitment(ctx, pkb, nb));
+  }
+
+  /** `pair.reveal`: accept only the FIRST (pka, Na) per attempt; return (pkb, nb) and the number to show. */
+  async onReveal(attemptId: string, pkaB64: string, naB64: string): Promise<{ pkb: string; nb: string; sas: string }> {
+    const a = this.attempts.get(attemptId);
+    if (!a) throw new Error("unknown attempt");
+    if (a.revealed) throw new Error("already revealed");
+    const pka = fromB64u(pkaB64);
+    const na = fromB64u(naB64);
+    if (pka.length !== SIZES.pubkey || pka[0] !== 4 || na.length !== SIZES.nonceSas) throw new Error("bad reveal");
+    const t = await transcriptHash(a.ctx, pka, a.pkb, na, a.nb);
+    a.revealed = { pka, na, t };
+    return { pkb: b64u(a.pkb), nb: b64u(a.nb), sas: await sas(t) };
+  }
+
+  /** The owner tapped Approve: make K_dev, wrap it under HKDF(ECDH), return the `pair.decision` fields. */
+  async approve(attemptId: string): Promise<{ wrappedKey: string; keyId: string }> {
+    const a = this.attempts.get(attemptId);
+    if (!a?.revealed) throw new Error("not revealed");
+    const kDev = new Uint8Array(randomBytes(SIZES.kDev));
+    const kid = await keyId(kDev);
+    const z = new Uint8Array(a.ecdh.computeSecret(a.revealed.pka));
+    const w = new Uint8Array(hkdfSync("sha256", z, a.revealed.t, "floconnect-wrap-v2", 32));
+    const { nonce, sealed } = gcmSeal(w, kDev, wrapAadManual(this.storeId, a.deviceId, kid));
+    this.keys.set(a.deviceId, { kDev, keyId: kid }); // bound to device_id at once
+    this.attempts.delete(attemptId); // ephemeral private key is dropped
+    return { wrappedKey: b64u(new Uint8Array([...nonce, ...sealed])), keyId: kid };
+  }
+
+  reject(attemptId: string): void {
+    this.attempts.delete(attemptId);
+  }
+
+  // ---- reports ----
+
+  /** Answers `report.get`: encrypts `{result}` for the device, or throws if the device has no key. */
+  async encryptReport(req: { rid: string; device_id: string; kid?: string; query: Record<string, unknown> }, result: unknown): Promise<{ enc: 1; kid: string; n: string; ct: string }> {
+    const key = this.keys.get(req.device_id);
+    if (!key) throw new Error("no key for device");
+    if (req.kid !== undefined && req.kid !== key.keyId) throw new Error("kid mismatch");
+    const aad = await reportAad(this.storeId, req.device_id, key.keyId, req.rid, req.query);
+    const { nonce, sealed } = gcmSeal(key.kDev, utf8(JSON.stringify({ result })), aad);
+    return { enc: 1, kid: key.keyId, n: b64u(nonce), ct: b64u(sealed) };
+  }
+
+  /** Called on `device.revoke` / `device.event revoked`. */
+  forget(deviceId: string): void {
+    this.keys.delete(deviceId);
+  }
+
+  static sha256Hex(s: string): string {
+    return createHash("sha256").update(s).digest("hex");
+  }
+
+  static canonical(query: Record<string, unknown>): string {
+    return canonicalQuery(query);
+  }
+}
