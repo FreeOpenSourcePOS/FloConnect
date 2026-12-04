@@ -45,6 +45,12 @@ export class RefPos {
   /** K_dev by device_id (after pairing completes) and by key_id (before the device_id is known). */
   readonly keys = new Map<string, DeviceKey>();
   readonly pendingByKid = new Map<string, DeviceKey>();
+  /** Every secret this POS handled (b64u and hex), so tests can prove the server never saw them. */
+  readonly secrets: string[] = [];
+
+  private note(...parts: Bytes[]): void {
+    for (const p of parts) this.secrets.push(b64u(p), toHex(p), Buffer.from(p).toString("base64"));
+  }
 
   constructor(
     readonly storeId: string,
@@ -62,6 +68,7 @@ export class RefPos {
     const w = new Uint8Array(hkdfSync("sha256", p, wrapSaltQr(this.storeId, kid), "floconnect-wrap-v1", 32));
     const { nonce, sealed } = gcmSeal(w, kDev, wrapAadQr(this.storeId, kid));
     this.pendingByKid.set(kid, { kDev, keyId: kid });
+    this.note(kDev, p);
     return { wrappedKey: b64u(new Uint8Array([...nonce, ...sealed])), keyId: kid, k: b64u(p) };
   }
 
@@ -122,6 +129,7 @@ export class RefPos {
     const w = new Uint8Array(hkdfSync("sha256", z, a.revealed.t, "floconnect-wrap-v2", 32));
     const { nonce, sealed } = gcmSeal(w, kDev, wrapAadManual(this.storeId, a.deviceId, kid));
     this.keys.set(a.deviceId, { kDev, keyId: kid }); // bound to device_id at once
+    this.note(kDev, z, w, new Uint8Array(a.ecdh.getPrivateKey()));
     this.attempts.delete(attemptId); // ephemeral private key is dropped
     return { wrappedKey: b64u(new Uint8Array([...nonce, ...sealed])), keyId: kid };
   }

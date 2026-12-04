@@ -60,6 +60,7 @@ describe("enrolment", () => {
     expect(res.status).toBe(426);
     expect(await res.json()).toEqual({
       error: { code: "pos_update_required", message: "Please update FloCafe", min_version: "1.0.0" },
+      message: "Please update FloCafe", // top-level copy for RevFlo's error parser
     });
   });
 

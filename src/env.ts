@@ -7,6 +7,7 @@ export interface Env {
   ASSETS: Fetcher;
   ENROLL_LIMITER: RateLimit;
   AUTH_FAIL_LIMITER: RateLimit;
+  CLAIM_LIMITER: RateLimit;
 
   // Secrets
   STORE_ID_SECRET: string;
@@ -16,10 +17,16 @@ export interface Env {
   MIN_POS_PROTO: string;
   MIN_APP_PROTO: string;
   MIN_POS_VERSION: string;
+  MIN_APP_VERSION: string;
   ENROLL_DAILY_CAP_DEFAULT: string;
   OFFLINE_AFTER_MS: string;
   POS_REPLY_TIMEOUT_MS: string;
   CONNECT_THROTTLE_MS: string;
+  /** Comma-separated browser origins allowed by CORS (the native app shells). */
+  APP_ORIGINS: string;
+  PAIR_TTL_MS: string;
+  ATTEMPT_DEADLINE_MS: string;
+  FINISH_POLL_MS: string;
 }
 
 export function intVar(value: string | undefined, fallback: number): number {

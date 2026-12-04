@@ -85,6 +85,12 @@ export class RefPhone {
   private t?: Bytes;
   private claimed!: Claimed;
   private storeId = "";
+  /** Secrets this phone handled (b64u, hex, base64), so tests can prove the server never saw them. */
+  readonly secrets: string[] = [];
+
+  private note(...parts: Bytes[]): void {
+    for (const p of parts) this.secrets.push(b64u(p), toHex(p), Buffer.from(p).toString("base64"));
+  }
 
   constructor(
     readonly host: string,
@@ -108,6 +114,8 @@ export class RefPhone {
     });
     const kp = (await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])) as CryptoKeyPair;
     this.ska = kp.privateKey;
+    const jwk = (await subtle.exportKey("jwk", kp.privateKey)) as JsonWebKey;
+    this.secrets.push(jwk.d!);
     this.pka = new Uint8Array((await subtle.exportKey("raw", kp.publicKey)) as ArrayBuffer);
     this.na = rand(SIZES.nonceSas);
     return { pka: b64u(this.pka), na: b64u(this.na) };
@@ -134,6 +142,7 @@ export class RefPhone {
     const w = await hkdf(z, this.t, "floconnect-wrap-v2");
     const kDev = await openWrapped(w, wrappedKey, wrapAadManual(this.storeId, this.claimed.deviceId, kid));
     if ((await keyId(kDev)) !== kid) throw new Error("key_id does not match the unwrapped key");
+    this.note(kDev, z);
     return kDev;
   }
 }

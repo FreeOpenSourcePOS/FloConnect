@@ -1,3 +1,4 @@
+import { runInDurableObject } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { PROTO, type EnrollReply, type HelloPayload } from "../shared/protocol.ts";
 
@@ -97,4 +98,20 @@ export async function connectPos(credential: string, query = `proto=${PROTO}`): 
 export async function sendHello(sock: TestSocket, payload: unknown = HELLO, id = "h1"): Promise<any> {
   sock.send(JSON.stringify({ v: 1, id, type: "hello", payload }));
   return JSON.parse(await sock.next());
+}
+
+/** Test-only: run SQL inside a store's Durable Object (inspect or age rows). */
+export function doSql(storeId: string, query: string, ...params: unknown[]): Promise<any[]> {
+  return runInDurableObject(stubFor(storeId), async (_instance, state) => state.storage.sql.exec(query, ...(params as any[])).toArray());
+}
+
+/** Test-only: age the open pairing session so it counts as expired (code and QR), in the DO and in D1. */
+export async function expireSession(storeId: string): Promise<void> {
+  await doSql(storeId, "UPDATE pairing SET expires_at = 1");
+  await env.DB.prepare("UPDATE pairing_codes SET expires_at = 1 WHERE store_id = ?1").bind(storeId).run();
+}
+
+/** Test-only: make the active attempt's deadline pass. */
+export async function expireAttempt(storeId: string): Promise<void> {
+  await doSql(storeId, "UPDATE attempt SET deadline = 1");
 }

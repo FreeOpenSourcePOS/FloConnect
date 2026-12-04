@@ -37,7 +37,9 @@ export const RECONNECT = {
 
 export type ErrorCode =
   | "bad_request"
+  | "payload_too_large"
   | "unauthorized"
+  | "device_revoked"
   | "not_found"
   | "store_blocked"
   | "pos_update_required"
@@ -47,6 +49,13 @@ export type ErrorCode =
   | "store_offline"
   | "pos_timeout"
   | "busy"
+  | "bad_reply"
+  | "reply_too_large"
+  | "pair_unavailable"
+  | "pair_rejected"
+  | "pair_timeout"
+  | "pair_expired"
+  | "device_limit"
   | "unknown_type"
   | "not_ready"
   | "internal";
@@ -56,6 +65,87 @@ export interface ErrorBody {
   message: string;
   status?: number;
   min_version?: string;
+  /** `pair_timeout` on `finish`: true when the attempt is over and polling again is pointless. */
+  final?: boolean;
+}
+
+/** Limits shared by the server and the clients (docs/design.md sections 5, 7). */
+export const LIMITS = {
+  maxDevices: 10,
+  maxAttemptsPerCode: 3,
+  maxClaimsPerHour: 10,
+  pairTtlMs: 5 * 60 * 1000,
+  attemptDeadlineMs: 120_000,
+  finishPollMs: 25_000,
+  reportsPerDevicePerMin: 30,
+  reportsPerStorePerMin: 120,
+  maxInFlight: 4,
+  maxBodyBytes: 4096,
+  posReplyTimeoutMs: 15_000,
+} as const;
+
+const DEVICE_TOKEN_RE = /^flo_dv_([0-9a-f]{24})_([0-9a-f]{16})_([A-Za-z0-9_-]{43})$/;
+
+/** Splits `flo_dv_<store_id>_<device_id>_<secret>`; returns null when the shape is wrong. */
+export function parseDeviceToken(value: string): { storeId: string; deviceId: string; secret: string } | null {
+  const m = DEVICE_TOKEN_RE.exec(value);
+  return m ? { storeId: m[1]!, deviceId: m[2]!, secret: m[3]! } : null;
+}
+
+/** An HTTP answer produced inside the Durable Object. The Worker turns it into a Response. */
+export interface ApiResult {
+  status: number;
+  body: unknown;
+  headers?: Record<string, string>;
+}
+
+/** The store as the phone sees it (summary and pairing answers). */
+export interface StoreInfo {
+  id: string;
+  name: string;
+  currency: string;
+  currency_symbol: string;
+  locale: string;
+  timezone: string;
+  business_day_start: string;
+}
+
+export interface DeviceInfo {
+  device_id: string;
+  name: string;
+  platform: string;
+  key_id: string;
+  created_at: number;
+  last_used_day: string | null;
+}
+
+export interface PairOpenPayload {
+  revoke_all?: boolean;
+  wrapped_key: string;
+  key_id: string;
+}
+
+export interface PairOpenReply {
+  code: string;
+  /** `flo://pair?s=..&p=..&h=..`. The POS appends `&k=<P>`. */
+  qr: string;
+  expires_at: number;
+}
+
+export interface PairingBundle {
+  device_token: string;
+  store: StoreInfo & { paired_at: string };
+  generation: number;
+  key_id: string;
+  wrapped_key: string;
+}
+
+/** Encrypted report reply carried in `report.get`'s reply and in the HTTP body. */
+export interface EncReport {
+  enc: 1;
+  kid: string;
+  n: string;
+  ct: string;
 }
 
 /** `{ v:1, id, type, payload }` request, in either direction. */

@@ -1,22 +1,32 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   CloseCode,
+  LIMITS,
   MAX_FRAME_BYTES,
   PING_TEXT,
   PONG_TEXT,
   fail,
   ok,
   parseCredential,
+  parseDeviceToken,
   parseFrame,
+  type ApiResult,
+  type DeviceInfo,
+  type EncReport,
   type ErrorBody,
+  type ErrorCode,
   type HelloReply,
+  type PairOpenReply,
+  type PairingBundle,
   type Reply,
   type Request as WireRequest,
+  type StoreInfo,
   type StoreProfile,
 } from "../shared/protocol.ts";
-import { safeEqual, sha256Hex } from "./crypto.ts";
+import { CODE_ALPHABET, isB64uLen, isPubkeyB64u, manualTokenSecret } from "../shared/transcript.ts";
+import { randomBase64Url, randomHex, safeEqual, sha256Hex } from "./crypto.ts";
 import { intVar, type Env } from "./env.ts";
-import { errorResponse } from "./http.ts";
+import { apiError, errorResponse } from "./http.ts";
 
 /** Kept on each socket across hibernation. */
 interface SocketState {
@@ -36,23 +46,95 @@ interface Pending {
   timer: ReturnType<typeof setTimeout>;
 }
 
-const MAX_IN_FLIGHT = 4;
+// `type` (not `interface`) so these satisfy the SQL row constraint.
+type DeviceRow = {
+  device_id: string;
+  token_hash: string;
+  name: string;
+  platform: string;
+  app_version: string;
+  key_id: string;
+  created_at: number;
+  last_used_day: string | null;
+  revoked_at: number | null;
+};
+
+type PairingRow = {
+  code_hash: string;
+  qr_secret_hash: string;
+  qr_wrapped_key: string;
+  key_id: string;
+  attempts: number;
+  expires_at: number;
+};
+
+/** claimed -> revealing -> revealed -> approved | rejected. Anything else deletes the row. */
+type AttemptRow = {
+  attempt_id: string;
+  secret_hash: string;
+  device_id: string;
+  device_name: string;
+  platform: string;
+  app_version: string;
+  commit_hex: string;
+  state: string;
+  deadline: number;
+  token_hash: string | null;
+  wrapped_key: string | null;
+  key_id: string | null;
+};
+
+const ACTIVE_STATES = ["claimed", "revealing", "revealed"];
+const REVOKED_KEEP_MS = 30 * 24 * 3600 * 1000;
+
+const unavailable = () => apiError("pair_unavailable", "This code is not valid. Ask for a new one.", 404);
+const offline = () => apiError("store_offline", "Store is offline", 503);
+
+/** The 8-character Crockford code: 40 random bits, 5 per character. */
+function randomCode(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(5));
+  let acc = 0;
+  let bits = 0;
+  let out = "";
+  for (const b of bytes) {
+    acc = (acc << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      out += CODE_ALPHABET[(acc >> (bits - 5)) & 31];
+      bits -= 5;
+      acc &= (1 << bits) - 1;
+    }
+  }
+  return out;
+}
 
 /**
  * One Durable Object per store. It holds the POS socket with the hibernation
  * API, so it accrues no duration while idle. No alarms and no background timers:
- * the only timer is the 15 s reply timeout while a request is in flight.
+ * the only timers are request-scoped (the POS reply timeout and the `finish` long poll).
  */
 export class StoreRoom extends DurableObject<Env> {
   private pending = new Map<string, Pending>();
+  private waiters = new Map<string, Array<() => void>>();
+  private deviceHits = new Map<string, { start: number; n: number }>();
+  private storeHits = { start: 0, n: 0 };
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)");
-      ctx.storage.sql.exec(
-        "CREATE TABLE IF NOT EXISTS profile (id INTEGER PRIMARY KEY CHECK(id = 1), json TEXT, updated_at INTEGER)",
+      const sql = ctx.storage.sql;
+      sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)");
+      sql.exec("CREATE TABLE IF NOT EXISTS profile (id INTEGER PRIMARY KEY CHECK(id = 1), json TEXT, updated_at INTEGER)");
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS devices (device_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, name TEXT, platform TEXT, app_version TEXT, key_id TEXT, created_at INTEGER, last_used_day TEXT, revoked_at INTEGER)",
       );
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS pairing (id INTEGER PRIMARY KEY CHECK(id = 1), code_hash TEXT, qr_secret_hash TEXT, qr_wrapped_key TEXT, key_id TEXT, attempts INTEGER, expires_at INTEGER)",
+      );
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS attempt (id INTEGER PRIMARY KEY CHECK(id = 1), attempt_id TEXT, secret_hash TEXT, device_id TEXT, device_name TEXT, platform TEXT, app_version TEXT, commit_hex TEXT, state TEXT, deadline INTEGER, token_hash TEXT, wrapped_key TEXT, key_id TEXT)",
+      );
+      sql.exec("CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, device_id TEXT)");
     });
     // Answered by the runtime without waking this object. The POS sends the text "ping" every 30 s.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING_TEXT, PONG_TEXT));
@@ -69,15 +151,65 @@ export class StoreRoom extends DurableObject<Env> {
     this.ctx.storage.sql.exec("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", k, v);
   }
 
+  private get storeId(): string {
+    return this.getMeta("store_id") ?? "";
+  }
+
+  private audit(kind: string, deviceId: string | null): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec("INSERT INTO audit (ts, kind, device_id) VALUES (?, ?, ?)", Date.now(), kind, deviceId);
+    sql.exec("DELETE FROM audit WHERE id <= (SELECT MAX(id) FROM audit) - 100");
+  }
+
+  private getSession(): PairingRow | null {
+    return this.ctx.storage.sql.exec<PairingRow>("SELECT * FROM pairing WHERE id = 1").toArray()[0] ?? null;
+  }
+
+  private getAttempt(): AttemptRow | null {
+    return this.ctx.storage.sql.exec<AttemptRow>("SELECT * FROM attempt WHERE id = 1").toArray()[0] ?? null;
+  }
+
+  private getDevice(deviceId: string): DeviceRow | null {
+    return this.ctx.storage.sql.exec<DeviceRow>("SELECT * FROM devices WHERE device_id = ?", deviceId).toArray()[0] ?? null;
+  }
+
+  private activeDeviceCount(): number {
+    return this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM devices WHERE revoked_at IS NULL").one().n;
+  }
+
+  private storeInfo(): StoreInfo {
+    const row = this.ctx.storage.sql.exec<{ json: string }>("SELECT json FROM profile WHERE id = 1").toArray()[0];
+    const p: Partial<StoreProfile> = row ? JSON.parse(row.json) : {};
+    return {
+      id: this.storeId,
+      name: p.name || this.getMeta("name") || "",
+      currency: p.currency ?? "",
+      currency_symbol: p.symbol ?? "",
+      locale: p.locale ?? "",
+      timezone: p.timezone ?? "",
+      business_day_start: p.business_day_start ?? "",
+    };
+  }
+
+  private generation(): number {
+    return Number(this.getMeta("generation") ?? "1");
+  }
+
+  private isBlocked(): boolean {
+    return this.getMeta("blocked") === "1";
+  }
+
   // ---- RPC (called by the Worker, never by clients) ----
 
   /** Stores the credential hash. Called once by enrolment. */
-  async init(storeId: string, credHash: string, product: string, now: number): Promise<void> {
+  async init(storeId: string, credHash: string, product: string, now: number, name = ""): Promise<void> {
     if (this.getMeta("cred_hash")) throw new Error("already initialised");
     this.setMeta("store_id", storeId);
     this.setMeta("cred_hash", credHash);
     this.setMeta("product", product);
     this.setMeta("created_at", String(now));
+    this.setMeta("generation", "1");
+    if (name) this.setMeta("name", name.slice(0, 80));
   }
 
   /** Blocks or unblocks the store. Returns false if the store was never enrolled. */
@@ -95,15 +227,383 @@ export class StoreRoom extends DurableObject<Env> {
     return this.liveSocket() ? "relay_connected" : "store_offline";
   }
 
-  /** Sends a request to the POS and waits for its reply (15 s). Used by the report relay (M3). */
+  /** Sends a request to the POS and waits for its reply (15 s). */
   async request(type: string, payload: unknown): Promise<RequestResult> {
+    return this.sendRequest(type, payload);
+  }
+
+  // ---- phone API (RPC from the Worker) ----
+
+  /** Phone: `GET /summary`. Answered from the profile and the socket state alone; never wakes the POS. */
+  async summary(token: string): Promise<ApiResult> {
+    const auth = await this.authDevice(token);
+    if ("status" in auth) return auth;
+    return { status: 200, body: { store: this.storeInfo(), connection: this.liveSocket() ? "relay_connected" : "store_offline", generation: this.generation() } };
+  }
+
+  /** Phone: `DELETE /device`. The phone unpairs itself. */
+  async unpair(token: string): Promise<ApiResult> {
+    const auth = await this.authDevice(token);
+    if ("status" in auth) return auth;
+    this.revokeDevice(auth.device.device_id, "device_unpaired");
+    return { status: 200, body: { revoked: 1 } };
+  }
+
+  /** Phone: `GET /live/report`. Relays one `report.get` and returns the POS's ciphertext untouched. */
+  async report(token: string, rid: string, query: Record<string, unknown>): Promise<ApiResult> {
+    const auth = await this.authDevice(token);
+    if ("status" in auth) return auth;
+    const dev = auth.device;
+
+    const limited = this.reportRateLimit(dev.device_id);
+    if (limited) return apiError("rate_limited", "Too many report requests", 429, {}, { "Retry-After": String(limited) });
+    if (!this.liveSocket()) return offline();
+
+    const r = await this.sendRequest("report.get", { rid, device_id: dev.device_id, kid: dev.key_id, query });
+
+    // A revoke that arrived while the POS was working must not yield new ciphertext.
+    const now = this.getDevice(dev.device_id);
+    if (!now || now.revoked_at) return apiError("device_revoked", "This device was removed", 401);
+
+    if (!r.ok) {
+      const e = r.error;
+      let status = Number.isInteger(e.status) && (e.status as number) >= 400 && (e.status as number) < 600 ? (e.status as number) : 502;
+      // A POS must not be able to make the phone purge its credential or hide as "revoked".
+      if (status === 401 || status === 403) status = 502;
+      const code = (typeof e.code === "string" && /^[a-z_]{1,40}$/.test(e.code) ? e.code : "bad_reply") as ErrorCode;
+      return apiError(code, String(e.message ?? "").slice(0, 200) || "The POS reported an error", status);
+    }
+    const p = r.payload as Partial<EncReport> | null;
+    if (
+      !p ||
+      p.enc !== 1 ||
+      p.kid !== dev.key_id ||
+      !isB64uLen(p.n, 12) ||
+      typeof p.ct !== "string" ||
+      p.ct.length < 22 ||
+      !/^[A-Za-z0-9_-]+$/.test(p.ct)
+    ) {
+      return apiError("bad_reply", "The POS answer was not an encrypted report", 502);
+    }
+    const body: EncReport = { enc: 1, kid: p.kid, n: p.n, ct: p.ct };
+    return { status: 200, body };
+  }
+
+  /** Phone: `POST /pairing/redeem` (QR route). */
+  async redeem(a: { p: string; deviceName: string; platform: string; appVersion: string }): Promise<ApiResult> {
+    if (this.isBlocked()) return unavailable();
+    // All awaits first: everything below the hashes is synchronous, so two redeems cannot both win.
+    const pHash = await sha256Hex(a.p);
+    const deviceId = randomHex(8);
+    const secret = randomBase64Url(32);
+    const tokenHash = await sha256Hex(secret);
+    this.sweep();
+    const s = this.getSession();
+    const now = Date.now();
+    if (!s || s.expires_at <= now) return unavailable();
+    if (!safeEqual(pHash, s.qr_secret_hash)) return unavailable();
+    if (this.activeDeviceCount() >= LIMITS.maxDevices) return apiError("device_limit", "This store already has 10 phones", 409);
+
+    this.insertDevice(deviceId, tokenHash, a.deviceName, a.platform, a.appVersion, s.key_id, now);
+    this.burnSession();
+    this.endActiveAttempt();
+    this.audit("paired_qr", deviceId);
+    this.pushEvent("paired", deviceId);
+    const bundle: PairingBundle = {
+      device_token: `flo_dv_${this.storeId}_${deviceId}_${secret}`,
+      store: { ...this.storeInfo(), paired_at: new Date(now).toISOString() },
+      generation: this.generation(),
+      key_id: s.key_id,
+      wrapped_key: s.qr_wrapped_key,
+    };
+    return { status: 200, body: bundle };
+  }
+
+  /** Phone: `POST /pairing/claim` (manual route). The Worker already matched the code in D1. */
+  async claim(a: { codeHash: string; deviceName: string; platform: string; appVersion: string }): Promise<ApiResult> {
+    if (this.isBlocked()) return unavailable();
+    // All awaits first: the check-and-insert below is synchronous, so only one claim can win.
+    const attemptSecret = randomBase64Url(32);
+    const secretHash = await sha256Hex(attemptSecret);
+    this.sweep();
+    const now = Date.now();
+    const s = this.getSession();
+    if (!s || s.expires_at <= now || !safeEqual(a.codeHash, s.code_hash) || s.attempts >= LIMITS.maxAttemptsPerCode) return unavailable();
+    const cur = this.getAttempt();
+    if (cur && ACTIVE_STATES.includes(cur.state)) return unavailable(); // one active attempt per session
+
+    // 10 claims per hour per store.
+    const winStart = Number(this.getMeta("claim_win") ?? "0");
+    let n = Number(this.getMeta("claim_n") ?? "0");
+    if (now - winStart >= 3_600_000) {
+      this.setMeta("claim_win", String(now));
+      n = 0;
+    }
+    if (n >= LIMITS.maxClaimsPerHour) return apiError("rate_limited", "Too many pairing requests for this store", 429, {}, { "Retry-After": "600" });
+    this.setMeta("claim_n", String(n + 1));
+
+    if (this.activeDeviceCount() >= LIMITS.maxDevices) return apiError("device_limit", "This store already has 10 phones", 409);
+    if (!this.liveSocket()) return offline();
+
+    const attemptId = this.storeId + randomHex(8);
+    const deviceId = randomHex(8);
+    const deadline = now + intVar(this.env.ATTEMPT_DEADLINE_MS, LIMITS.attemptDeadlineMs);
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM attempt WHERE id = 1");
+    sql.exec(
+      "INSERT INTO attempt (id, attempt_id, secret_hash, device_id, device_name, platform, app_version, commit_hex, state, deadline) VALUES (1, ?, ?, ?, ?, ?, ?, '', 'claimed', ?)",
+      attemptId,
+      secretHash,
+      deviceId,
+      a.deviceName,
+      a.platform,
+      a.appVersion,
+      deadline,
+    );
+    sql.exec("UPDATE pairing SET attempts = attempts + 1 WHERE id = 1");
+
+    const r = await this.sendRequest("pair.claim", { attempt_id: attemptId, device_id: deviceId, device_name: a.deviceName, platform: a.platform });
+    if (!this.attemptIs(attemptId, ["claimed"])) return unavailable(); // replaced or ended meanwhile
+    const commit = r.ok ? (r.payload as { commit?: unknown } | null)?.commit : undefined;
+    if (!r.ok || typeof commit !== "string" || !/^[0-9a-f]{64}$/.test(commit)) {
+      this.endActiveAttempt();
+      return r.ok ? apiError("bad_reply", "The POS answer was not valid", 502) : this.transportError(r.error);
+    }
+    sql.exec("UPDATE attempt SET commit_hex = ? WHERE id = 1", commit);
+    return {
+      status: 200,
+      body: { attempt_id: attemptId, attempt_secret: attemptSecret, device_id: deviceId, store: { id: this.storeId, name: this.storeInfo().name }, commit, deadline },
+    };
+  }
+
+  /** Phone: `POST /pairing/reveal`. Forwards (pka, Na) to the POS once and returns (pkb, Nb). */
+  async reveal(a: { attemptId: string; attemptSecret: string; pka: string; na: string }): Promise<ApiResult> {
+    this.sweep();
+    const row = await this.matchAttempt(a.attemptId, a.attemptSecret);
+    if (!row || row.state !== "claimed") return unavailable();
+    // Set before any await: a second reveal now finds the state changed.
+    const tokenHash = await sha256Hex(await manualTokenSecret(a.attemptSecret, row.device_id));
+    if (!this.attemptIs(a.attemptId, ["claimed"])) return unavailable();
+    this.ctx.storage.sql.exec("UPDATE attempt SET state = 'revealing', token_hash = ? WHERE id = 1", tokenHash);
+
+    const r = await this.sendRequest("pair.reveal", { attempt_id: a.attemptId, pka: a.pka, na: a.na });
+    if (!this.attemptIs(a.attemptId, ["revealing"])) return unavailable();
+    const p = r.ok ? (r.payload as { pkb?: unknown; nb?: unknown } | null) : null;
+    if (!r.ok || !p || !isPubkeyB64u(p.pkb) || !isB64uLen(p.nb, 16)) {
+      this.endActiveAttempt();
+      return r.ok ? apiError("bad_reply", "The POS answer was not valid", 502) : this.transportError(r.error);
+    }
+    this.ctx.storage.sql.exec("UPDATE attempt SET state = 'revealed' WHERE id = 1");
+    return { status: 200, body: { pkb: p.pkb, nb: p.nb } };
+  }
+
+  /** Phone: `POST /pairing/finish`. Long poll until the owner decides. */
+  async finish(a: { attemptId: string; attemptSecret: string }): Promise<ApiResult> {
+    this.sweep();
+    const first = await this.matchAttempt(a.attemptId, a.attemptSecret);
+    if (!first) return unavailable();
+    const pollMs = intVar(this.env.FINISH_POLL_MS, LIMITS.finishPollMs);
+    const until = Date.now() + pollMs;
+    for (;;) {
+      const row = this.getAttempt();
+      if (!row || row.attempt_id !== a.attemptId) {
+        return apiError("pair_timeout", "Pairing did not finish", 408, { final: true });
+      }
+      if (row.state === "approved") return this.deliver(row, a.attemptSecret);
+      if (row.state === "rejected") {
+        this.ctx.storage.sql.exec("DELETE FROM attempt WHERE id = 1");
+        return apiError("pair_rejected", "The owner rejected this phone", 409);
+      }
+      const now = Date.now();
+      if (row.deadline <= now) {
+        this.endActiveAttempt();
+        return apiError("pair_timeout", "Pairing took too long", 408, { final: true });
+      }
+      if (now >= until) return apiError("pair_timeout", "Still waiting for the owner", 408, { final: false });
+      await this.waitForDecision(a.attemptId, Math.min(until, row.deadline) - now);
+    }
+  }
+
+  // ---- pairing internals ----
+
+  private attemptIs(attemptId: string, states: string[]): boolean {
+    const a = this.getAttempt();
+    return !!a && a.attempt_id === attemptId && states.includes(a.state);
+  }
+
+  private async matchAttempt(attemptId: string, secret: string): Promise<AttemptRow | null> {
+    const a = this.getAttempt();
+    if (!a || a.attempt_id !== attemptId || (a.deadline <= Date.now() && ACTIVE_STATES.includes(a.state))) return null;
+    return safeEqual(await sha256Hex(secret), a.secret_hash) ? a : null;
+  }
+
+  private transportError(e: ErrorBody): ApiResult {
+    if (e.code === "pos_timeout") return apiError("pos_timeout", "The POS did not answer", 504);
+    if (e.code === "store_offline") return offline();
+    // Any other POS-side refusal looks the same as an unusable code.
+    return unavailable();
+  }
+
+  private async deliver(row: AttemptRow, attemptSecret: string): Promise<ApiResult> {
+    const dev = this.getDevice(row.device_id);
+    this.ctx.storage.sql.exec("DELETE FROM attempt WHERE id = 1");
+    if (!dev || dev.revoked_at || !row.wrapped_key || !row.key_id) return unavailable();
+    const secret = await manualTokenSecret(attemptSecret, row.device_id);
+    this.pushEvent("paired", row.device_id);
+    const bundle: PairingBundle = {
+      device_token: `flo_dv_${this.storeId}_${row.device_id}_${secret}`,
+      store: { ...this.storeInfo(), paired_at: new Date(dev.created_at).toISOString() },
+      generation: this.generation(),
+      key_id: row.key_id,
+      wrapped_key: row.wrapped_key,
+    };
+    return { status: 200, body: bundle };
+  }
+
+  private waitForDecision(attemptId: string, ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const t = setTimeout(done, Math.max(1, ms));
+      function done() {
+        clearTimeout(t);
+        resolve();
+      }
+      const list = this.waiters.get(attemptId) ?? [];
+      list.push(done);
+      this.waiters.set(attemptId, list);
+    });
+  }
+
+  private wake(attemptId: string): void {
+    const list = this.waiters.get(attemptId);
+    this.waiters.delete(attemptId);
+    for (const f of list ?? []) f();
+  }
+
+  /** Ends a not-yet-decided attempt (socket lost, session replaced, deadline). Decided ones are left to be delivered. */
+  private endActiveAttempt(): void {
+    const a = this.getAttempt();
+    if (a && ACTIVE_STATES.includes(a.state)) {
+      this.ctx.storage.sql.exec("DELETE FROM attempt WHERE id = 1");
+      this.wake(a.attempt_id);
+    }
+  }
+
+  /** Request-scoped housekeeping. No alarms: expired rows are removed when the next pairing call arrives. */
+  private sweep(): void {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    const a = this.getAttempt();
+    if (a && a.deadline <= now) {
+      // Never delivered: forget the device that approval created, so no live token survives.
+      if (a.state === "approved") sql.exec("DELETE FROM devices WHERE device_id = ?", a.device_id);
+      sql.exec("DELETE FROM attempt WHERE id = 1");
+      this.wake(a.attempt_id);
+    }
+    const s = this.getSession();
+    if (s && s.expires_at <= now) sql.exec("DELETE FROM pairing WHERE id = 1");
+    sql.exec("DELETE FROM devices WHERE revoked_at IS NOT NULL AND revoked_at < ?", now - REVOKED_KEEP_MS);
+  }
+
+  /** Whichever route completes (or the owner rejects) burns the code and the QR. */
+  private burnSession(): void {
+    const s = this.getSession();
+    if (!s) return;
+    this.ctx.storage.sql.exec("DELETE FROM pairing WHERE id = 1");
+    this.ctx.waitUntil(
+      this.env.DB.prepare("DELETE FROM pairing_codes WHERE code_hash = ?1")
+        .bind(s.code_hash)
+        .run()
+        .then(
+          () => undefined,
+          () => undefined,
+        ),
+    );
+  }
+
+  private insertDevice(deviceId: string, tokenHash: string, name: string, platform: string, appVersion: string, keyId: string, now: number): void {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO devices (device_id, token_hash, name, platform, app_version, key_id, created_at, last_used_day, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+      deviceId,
+      tokenHash,
+      name,
+      platform,
+      appVersion,
+      keyId,
+      now,
+    );
+  }
+
+  private revokeDevice(deviceId: string, kind: string): boolean {
+    const r = this.ctx.storage.sql.exec("UPDATE devices SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL", Date.now(), deviceId);
+    if (r.rowsWritten === 0) return false;
+    this.audit(kind, deviceId);
+    this.pushEvent("revoked", deviceId);
+    return true;
+  }
+
+  private deviceInfo(d: DeviceRow): DeviceInfo {
+    return { device_id: d.device_id, name: d.name, platform: d.platform, key_id: d.key_id, created_at: d.created_at, last_used_day: d.last_used_day };
+  }
+
+  /** Tells the POS (no reply expected) so it can refresh its list and drop a revoked device's key. */
+  private pushEvent(kind: "paired" | "revoked", deviceId: string): void {
+    const dev = this.getDevice(deviceId);
     const ws = this.liveSocket();
-    if (!ws) return { ok: false, error: { code: "store_offline", message: "Store is offline", status: 503 } };
-    if (this.pending.size >= MAX_IN_FLIGHT) {
-      return { ok: false, error: { code: "busy", message: "Too many requests in flight", status: 429 } };
+    if (!ws || !dev) return;
+    const frame: WireRequest = { v: 1, id: crypto.randomUUID(), type: "device.event", payload: { kind, device: this.deviceInfo(dev) } };
+    try {
+      ws.send(JSON.stringify(frame));
+    } catch {
+      // the POS refreshes its list on reconnect
+    }
+  }
+
+  // ---- phone auth and report limits ----
+
+  /** Checks the token against the `devices` row (constant time). Never touches D1. */
+  private async authDevice(token: string): Promise<{ device: DeviceRow } | ApiResult> {
+    const t = parseDeviceToken(token);
+    const deny = () => apiError("unauthorized", "Invalid token", 401);
+    if (!t || t.storeId !== this.storeId) return deny();
+    if (this.isBlocked()) return apiError("store_blocked", "This store is blocked", 403);
+    const d = this.getDevice(t.deviceId);
+    if (!d || !safeEqual(await sha256Hex(t.secret), d.token_hash)) return deny();
+    if (d.revoked_at) return apiError("device_revoked", "This device was removed", 401);
+    const day = new Date().toISOString().slice(0, 10);
+    if (d.last_used_day !== day) {
+      this.ctx.storage.sql.exec("UPDATE devices SET last_used_day = ? WHERE device_id = ?", day, d.device_id); // at most once a day
+      d.last_used_day = day;
+    }
+    return { device: d };
+  }
+
+  /** Fixed one-minute windows in memory: 30 per device and 120 per store. Returns Retry-After seconds, or 0. */
+  private reportRateLimit(deviceId: string): number {
+    const now = Date.now();
+    const minute = 60_000;
+    if (now - this.storeHits.start >= minute) this.storeHits = { start: now, n: 0 };
+    let d = this.deviceHits.get(deviceId);
+    if (!d || now - d.start >= minute) {
+      d = { start: now, n: 0 };
+      this.deviceHits.set(deviceId, d);
+    }
+    if (d.n >= LIMITS.reportsPerDevicePerMin) return Math.max(1, Math.ceil((d.start + minute - now) / 1000));
+    if (this.storeHits.n >= LIMITS.reportsPerStorePerMin) return Math.max(1, Math.ceil((this.storeHits.start + minute - now) / 1000));
+    d.n += 1;
+    this.storeHits.n += 1;
+    return 0;
+  }
+
+  // ---- POS requests ----
+
+  private sendRequest(type: string, payload: unknown): Promise<RequestResult> {
+    const ws = this.liveSocket();
+    if (!ws) return Promise.resolve({ ok: false, error: { code: "store_offline", message: "Store is offline", status: 503 } });
+    if (this.pending.size >= LIMITS.maxInFlight) {
+      return Promise.resolve({ ok: false, error: { code: "busy", message: "Too many requests in flight", status: 429 } });
     }
     const id = crypto.randomUUID();
-    const timeoutMs = intVar(this.env.POS_REPLY_TIMEOUT_MS, 15_000);
+    const timeoutMs = intVar(this.env.POS_REPLY_TIMEOUT_MS, LIMITS.posReplyTimeoutMs);
     const result = new Promise<RequestResult>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -141,7 +641,10 @@ export class StoreRoom extends DurableObject<Env> {
     }
     this.setMeta("last_connect_ms", String(now));
 
-    const proto = Number(new URL(request.url).searchParams.get("proto"));
+    const url = new URL(request.url);
+    const host = url.host.toLowerCase();
+    if (this.getMeta("host") !== host) this.setMeta("host", host);
+    const proto = Number(url.searchParams.get("proto"));
     const pair = new WebSocketPair();
     const client = pair[0];
     const server = pair[1];
@@ -160,6 +663,8 @@ export class StoreRoom extends DurableObject<Env> {
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== "string") return void ws.close(1003, "text only");
     if (message.length > MAX_FRAME_BYTES || (message.length > MAX_FRAME_BYTES / 4 && new TextEncoder().encode(message).byteLength > MAX_FRAME_BYTES)) {
+      // The reply id cannot be read from an oversize frame, so fail whatever was waiting on this socket.
+      this.failPendingFor(ws, { code: "reply_too_large", message: "The POS reply was too large", status: 502 });
       return void ws.close(1009, "frame too large");
     }
     if (message === PING_TEXT) return; // normally answered by the runtime already
@@ -177,11 +682,22 @@ export class StoreRoom extends DurableObject<Env> {
       return;
     }
     if (!state.hello) return void ws.send(JSON.stringify(fail(req.id, "not_ready", "Send hello first", 400)));
-    ws.send(JSON.stringify(fail(req.id, "unknown_type", `Unknown type: ${req.type.slice(0, 40)}`, 400)));
+    let reply: Reply;
+    try {
+      reply = await this.onPosRequest(req);
+    } catch {
+      reply = fail(req.id, "internal", "Internal error", 500);
+    }
+    try {
+      ws.send(JSON.stringify(reply));
+    } catch {
+      // socket closed meanwhile
+    }
   }
 
   override async webSocketClose(ws: WebSocket, code: number): Promise<void> {
     this.failPendingFor(ws);
+    this.endActiveAttempt();
     try {
       // Echo a valid close code. 1005/1006 and out-of-range values cannot be sent.
       ws.close(code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 ? code : 1000);
@@ -192,6 +708,108 @@ export class StoreRoom extends DurableObject<Env> {
 
   override async webSocketError(ws: WebSocket): Promise<void> {
     this.failPendingFor(ws);
+    this.endActiveAttempt();
+  }
+
+  // ---- POS requests handled here ----
+
+  private async onPosRequest(req: WireRequest): Promise<Reply> {
+    const p = (req.payload ?? {}) as Record<string, unknown>;
+    switch (req.type) {
+      case "pair.open":
+        return this.onPairOpen(req.id, p);
+      case "pair.decision":
+        return this.onPairDecision(req.id, p);
+      case "devices.list": {
+        const rows = this.ctx.storage.sql.exec<DeviceRow>("SELECT * FROM devices WHERE revoked_at IS NULL ORDER BY created_at").toArray();
+        return ok(req.id, { devices: rows.map((d) => this.deviceInfo(d)) });
+      }
+      case "device.revoke": {
+        if (p.all === true) {
+          const ids = this.ctx.storage.sql.exec<{ device_id: string }>("SELECT device_id FROM devices WHERE revoked_at IS NULL").toArray();
+          let n = 0;
+          for (const { device_id } of ids) if (this.revokeDevice(device_id, "revoked")) n++;
+          return ok(req.id, { revoked: n });
+        }
+        if (typeof p.device_id !== "string" || !/^[0-9a-f]{16}$/.test(p.device_id)) return fail(req.id, "bad_request", "Invalid device_id", 400);
+        return ok(req.id, { revoked: this.revokeDevice(p.device_id, "revoked") ? 1 : 0 });
+      }
+      default:
+        return fail(req.id, "unknown_type", `Unknown type: ${req.type.slice(0, 40)}`, 400);
+    }
+  }
+
+  private async onPairOpen(id: string, p: Record<string, unknown>): Promise<Reply> {
+    if (!isB64uLen(p.wrapped_key, 60) || !isB64uLen(p.key_id, 8)) return fail(id, "bad_request", "Invalid wrapped_key or key_id", 400);
+    if (p.revoke_all !== undefined && typeof p.revoke_all !== "boolean") return fail(id, "bad_request", "Invalid revoke_all", 400);
+    this.sweep();
+    const sql = this.ctx.storage.sql;
+
+    // A new session replaces the old one and aborts any attempt that has not been decided.
+    this.endActiveAttempt();
+    this.burnSession();
+    if (p.revoke_all) {
+      const ids = sql.exec<{ device_id: string }>("SELECT device_id FROM devices WHERE revoked_at IS NULL").toArray();
+      for (const { device_id } of ids) this.revokeDevice(device_id, "revoked");
+      this.setMeta("generation", String(this.generation() + 1));
+    }
+
+    const now = Date.now();
+    const expiresAt = now + intVar(this.env.PAIR_TTL_MS, LIMITS.pairTtlMs);
+    let code = "";
+    let codeHash = "";
+    await this.env.DB.prepare("DELETE FROM pairing_codes WHERE expires_at < ?1").bind(now).run();
+    for (let i = 0; ; i++) {
+      code = randomCode();
+      codeHash = await sha256Hex(code);
+      try {
+        await this.env.DB.prepare("INSERT INTO pairing_codes (code_hash, store_id, expires_at) VALUES (?1, ?2, ?3)").bind(codeHash, this.storeId, expiresAt).run();
+        break;
+      } catch (e) {
+        if (i >= 4) throw e; // repeated collisions or D1 down
+      }
+    }
+    const qrSecret = randomBase64Url(16);
+    sql.exec("DELETE FROM pairing WHERE id = 1");
+    sql.exec(
+      "INSERT INTO pairing (id, code_hash, qr_secret_hash, qr_wrapped_key, key_id, attempts, expires_at) VALUES (1, ?, ?, ?, ?, 0, ?)",
+      codeHash,
+      await sha256Hex(qrSecret),
+      p.wrapped_key,
+      p.key_id,
+      expiresAt,
+    );
+    this.audit(p.revoke_all ? "pair_open_revoke_all" : "pair_open", null);
+    const host = this.getMeta("host") ?? "";
+    const reply: PairOpenReply = { code, qr: `flo://pair?s=${this.storeId}&p=${qrSecret}&h=${host}`, expires_at: expiresAt };
+    return ok(id, reply);
+  }
+
+  private async onPairDecision(id: string, p: Record<string, unknown>): Promise<Reply> {
+    this.sweep();
+    const a = this.getAttempt();
+    if (typeof p.attempt_id !== "string" || typeof p.approve !== "boolean") return fail(id, "bad_request", "Invalid decision", 400);
+    if (!a || a.attempt_id !== p.attempt_id) return fail(id, "pair_unavailable", "No such pairing attempt", 404);
+    if (a.state !== "revealed") return fail(id, "bad_request", "Attempt is not ready for a decision", 409);
+    if (a.deadline <= Date.now()) return fail(id, "pair_expired", "The pairing attempt expired", 410);
+    const sql = this.ctx.storage.sql;
+    if (!p.approve) {
+      sql.exec("UPDATE attempt SET state = 'rejected' WHERE id = 1");
+      this.burnSession();
+      this.audit("pair_rejected", a.device_id);
+      this.wake(a.attempt_id);
+      return ok(id, { ok: true });
+    }
+    if (!isB64uLen(p.wrapped_key, 60) || !isB64uLen(p.key_id, 8)) return fail(id, "bad_request", "Invalid wrapped_key or key_id", 400);
+    if (this.activeDeviceCount() >= LIMITS.maxDevices) return fail(id, "device_limit", "This store already has 10 phones", 409);
+    if (!a.token_hash) return fail(id, "internal", "Attempt has no token", 500);
+    // Only now does a device row (and so a usable token) exist.
+    this.insertDevice(a.device_id, a.token_hash, a.device_name, a.platform, a.app_version, p.key_id, Date.now());
+    sql.exec("UPDATE attempt SET state = 'approved', wrapped_key = ?, key_id = ? WHERE id = 1", p.wrapped_key, p.key_id);
+    this.burnSession();
+    this.audit("paired_manual", a.device_id);
+    this.wake(a.attempt_id);
+    return ok(id, { ok: true });
   }
 
   // ---- internals ----
@@ -264,11 +882,9 @@ export class StoreRoom extends DurableObject<Env> {
     entry.resolve(result);
   }
 
-  private failPendingFor(ws: WebSocket): void {
+  private failPendingFor(ws: WebSocket, error: ErrorBody = { code: "store_offline", message: "Store is offline", status: 503 }): void {
     for (const [id, entry] of this.pending) {
-      if (entry.ws === ws) {
-        this.settle(id, { ok: false, error: { code: "store_offline", message: "Store is offline", status: 503 } });
-      }
+      if (entry.ws === ws) this.settle(id, { ok: false, error });
     }
   }
 
@@ -282,6 +898,7 @@ export class StoreRoom extends DurableObject<Env> {
       // already closed
     }
     this.failPendingFor(ws);
+    this.endActiveAttempt();
   }
 
   private liveSocket(): WebSocket | null {

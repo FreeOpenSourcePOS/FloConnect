@@ -18,6 +18,10 @@ export default defineConfig(async () => {
             OFFLINE_AFTER_MS: "600",
             POS_REPLY_TIMEOUT_MS: "300",
             CONNECT_THROTTLE_MS: "400",
+            // Long enough that no test races them; tests age rows with expireSession/expireAttempt.
+            PAIR_TTL_MS: "60000",
+            ATTEMPT_DEADLINE_MS: "60000",
+            FINISH_POLL_MS: "400",
             MIN_POS_PROTO: "1",
             MIN_POS_VERSION: "1.0.0",
           },
