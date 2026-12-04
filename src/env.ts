@@ -1,0 +1,28 @@
+import type { StoreRoom } from "./store-room.ts";
+
+/** Worker bindings, variables and secrets (see wrangler.toml). */
+export interface Env {
+  STORE_ROOM: DurableObjectNamespace<StoreRoom>;
+  DB: D1Database;
+  ASSETS: Fetcher;
+  ENROLL_LIMITER: RateLimit;
+  AUTH_FAIL_LIMITER: RateLimit;
+
+  // Secrets
+  STORE_ID_SECRET: string;
+  ADMIN_TOKEN?: string;
+
+  // Variables (strings, as Wrangler passes them)
+  MIN_POS_PROTO: string;
+  MIN_APP_PROTO: string;
+  MIN_POS_VERSION: string;
+  ENROLL_DAILY_CAP_DEFAULT: string;
+  OFFLINE_AFTER_MS: string;
+  POS_REPLY_TIMEOUT_MS: string;
+  CONNECT_THROTTLE_MS: string;
+}
+
+export function intVar(value: string | undefined, fallback: number): number {
+  const n = Number.parseInt(value ?? "", 10);
+  return Number.isFinite(n) ? n : fallback;
+}
