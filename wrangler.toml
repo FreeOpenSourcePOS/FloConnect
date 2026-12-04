@@ -1,0 +1,76 @@
+name = "floconnect"
+main = "src/worker.ts"
+compatibility_date = "2026-08-01"
+
+# Production domain: add your own custom domain here (see README, self-hosting).
+# routes = [{ pattern = "connect.example.com", custom_domain = true }]
+
+# Static landing page. Only API paths run the Worker; page loads cost nothing.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/healthz", "/v1/*", "/api/*"]
+
+[vars]
+# Protocol gate (docs/design.md section 3). Raise these to force updates.
+MIN_POS_PROTO = "1"
+MIN_APP_PROTO = "1"
+MIN_POS_VERSION = "0.0.0"
+MIN_APP_VERSION = "0.0.0"
+# Default daily cap on new stores. The live value is in D1 (settings table).
+ENROLL_DAILY_CAP_DEFAULT = "500"
+# Liveness and reply windows, in milliseconds.
+OFFLINE_AFTER_MS = "75000"
+POS_REPLY_TIMEOUT_MS = "15000"
+CONNECT_THROTTLE_MS = "5000"
+# Pairing windows (section 5): code lifetime, attempt deadline, finish long-poll.
+PAIR_TTL_MS = "300000"
+ATTEMPT_DEADLINE_MS = "120000"
+FINISH_POLL_MS = "25000"
+# CORS: the Capacitor app shells only. Never a wildcard.
+APP_ORIGINS = "capacitor://localhost,https://localhost,http://localhost"
+
+[[durable_objects.bindings]]
+name = "STORE_ROOM"
+class_name = "StoreRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["StoreRoom"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "floconnect"
+# Placeholder. Create your own database and put its id here (README).
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# Workers Rate Limiting bindings: coarse per-IP brakes, per location.
+[[ratelimits]]
+name = "ENROLL_LIMITER"
+namespace_id = "1001"
+simple = { limit = 3, period = 60 }
+
+[[ratelimits]]
+name = "AUTH_FAIL_LIMITER"
+namespace_id = "1002"
+simple = { limit = 20, period = 60 }
+
+[[ratelimits]]
+name = "CLAIM_LIMITER"
+namespace_id = "1003"
+simple = { limit = 5, period = 60 }
+
+# Coarse per-IP brake in front of every Durable Object call that is not yet authenticated
+# (POS connect, redeem, reveal, finish, phone store routes). Generous: one IP may be a shared NAT.
+[[ratelimits]]
+name = "PREAUTH_LIMITER"
+namespace_id = "1004"
+simple = { limit = 120, period = 60 }
+
+[observability]
+enabled = true
+head_sampling_rate = 0.05
+
+# Secrets (never in this file): STORE_ID_SECRET, ADMIN_TOKEN.
+# Local dev: copy .dev.vars.example to .dev.vars.

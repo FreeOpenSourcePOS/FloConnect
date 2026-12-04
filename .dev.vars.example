@@ -1,0 +1,4 @@
+# Copy to .dev.vars for `wrangler dev`. Never commit .dev.vars.
+# Generate each with: openssl rand -base64 32
+STORE_ID_SECRET=replace-with-random
+ADMIN_TOKEN=replace-with-random
