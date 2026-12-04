@@ -1,0 +1,29 @@
+import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-pool-workers";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig(async () => {
+  const migrations = await readD1Migrations("./migrations");
+  return {
+    plugins: [
+      cloudflareTest({
+        wrangler: { configPath: "./wrangler.toml" },
+        miniflare: {
+          bindings: {
+            TEST_MIGRATIONS: migrations,
+            STORE_ID_SECRET: "test-store-id-secret",
+            ADMIN_TOKEN: "test-admin-token",
+            // Short windows so liveness tests run in well under a second.
+            OFFLINE_AFTER_MS: "600",
+            POS_REPLY_TIMEOUT_MS: "300",
+            CONNECT_THROTTLE_MS: "400",
+            MIN_POS_PROTO: "1",
+            MIN_POS_VERSION: "1.0.0",
+          },
+        },
+      }),
+    ],
+    test: {
+      setupFiles: ["./test/setup.ts"],
+    },
+  };
+});
