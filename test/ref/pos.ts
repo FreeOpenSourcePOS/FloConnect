@@ -52,11 +52,16 @@ export class RefPos {
     for (const p of parts) this.secrets.push(b64u(p), toHex(p), Buffer.from(p).toString("base64"));
   }
 
-  constructor(
-    readonly storeId: string,
-    readonly host: string,
-    readonly proto = 1,
-  ) {}
+  readonly storeId: string;
+  readonly host: string;
+  readonly proto: number;
+
+  // Plain fields (no parameter properties) so Node can run this file directly via type stripping.
+  constructor(storeId: string, host: string, proto = 1) {
+    this.storeId = storeId;
+    this.host = host;
+    this.proto = proto;
+  }
 
   // ---- QR route ----
 

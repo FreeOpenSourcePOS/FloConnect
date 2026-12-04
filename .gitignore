@@ -7,3 +7,4 @@ dist/
 .env.*
 !.dev.vars.example
 .mock-pos.json
+.mock-phone.json

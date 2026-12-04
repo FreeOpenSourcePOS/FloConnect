@@ -92,12 +92,18 @@ export class RefPhone {
     for (const p of parts) this.secrets.push(b64u(p), toHex(p), Buffer.from(p).toString("base64"));
   }
 
-  constructor(
-    readonly host: string,
-    readonly deviceName = "Test Phone",
-    readonly platform = "android",
-    readonly proto = 1,
-  ) {}
+  readonly host: string;
+  readonly deviceName: string;
+  readonly platform: string;
+  readonly proto: number;
+
+  // Plain fields (no parameter properties) so Node can run this file directly via type stripping.
+  constructor(host: string, deviceName = "Test Phone", platform = "android", proto = 1) {
+    this.host = host;
+    this.deviceName = deviceName;
+    this.platform = platform;
+    this.proto = proto;
+  }
 
   /** After `claim` returned: build ctx and the ephemeral key. */
   async afterClaim(storeId: string, code: string, claimed: Claimed): Promise<{ pka: string; na: string }> {
