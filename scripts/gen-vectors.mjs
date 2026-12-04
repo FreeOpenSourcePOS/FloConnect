@@ -97,7 +97,7 @@ const rid = b64u(seq(0xd0, 16));
 const rq = { view: "sales", date: "2026-12-04", limit: 10 };
 const aadRep = Buffer.concat([lp("rep1"), lp(P.store_id), lp(P.device_id), lp(kid), lp(rid), lp(sha(canon(rq)))]);
 const repNonce = seq(0xe0, 12);
-const plaintext = JSON.stringify({ result: { report_contract_version: 1, basis: "daily-sales-export", generated_at: "2026-12-04T10:00:00.000Z", total: 1234.5 } });
+const plaintext = JSON.stringify({ result: { report_contract_version: 1, basis: "daily-sales-export", meta: { generated_at: "2026-12-04T10:00:00.000Z" }, total: 1234.5 } });
 const sealed = gcm(kDev, repNonce, Buffer.from(plaintext), aadRep);
 
 const out = {
