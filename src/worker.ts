@@ -453,18 +453,26 @@ export default {
     if (pathname.startsWith("/api/")) {
       if (request.method === "OPTIONS") return preflight(request, env);
       if (!env.STORE_ID_SECRET) return withCors(request, env, errorResponse("internal", "Server misconfigured", 500));
-      return withCors(request, env, await handleApi(request, env, pathname));
+      try {
+        return withCors(request, env, await handleApi(request, env, pathname));
+      } catch {
+        return withCors(request, env, errorResponse("internal", "Internal server error", 500));
+      }
     }
     if (!env.STORE_ID_SECRET) return errorResponse("internal", "Server misconfigured", 500);
-    switch (pathname) {
-      case "/v1/enroll":
-        return handleEnroll(request, env);
-      case "/v1/pos/connect":
-        return handlePosConnect(request, env);
-      case "/v1/admin/block":
-        return handleAdminBlock(request, env);
-      default:
-        return errorResponse("not_found", "Not found", 404);
+    try {
+      switch (pathname) {
+        case "/v1/enroll":
+          return await handleEnroll(request, env);
+        case "/v1/pos/connect":
+          return await handlePosConnect(request, env);
+        case "/v1/admin/block":
+          return await handleAdminBlock(request, env);
+        default:
+          return errorResponse("not_found", "Not found", 404);
+      }
+    } catch {
+      return errorResponse("internal", "Internal server error", 500);
     }
   },
 } satisfies ExportedHandler<Env>;

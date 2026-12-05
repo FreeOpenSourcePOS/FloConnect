@@ -228,6 +228,7 @@ export class StoreRoom extends DurableObject<Env> {
     this.setMeta("blocked", blocked ? "1" : "0");
     if (blocked) {
       for (const ws of this.ctx.getWebSockets()) this.drop(ws, CloseCode.Blocked, "blocked");
+      this.burnSession();
       this.endActiveAttempt();
       const a = this.getAttempt();
       if (a && a.state === "approved") {
@@ -730,7 +731,7 @@ export class StoreRoom extends DurableObject<Env> {
   // ---- WebSocket upgrade ----
 
   override async fetch(request: Request): Promise<Response> {
-    const cred = parseCredential(request.headers.get("Authorization")?.replace(/^Bearer /, "") ?? "");
+    const cred = parseCredential(request.headers.get("Authorization")?.replace(/^Bearer /, "").trim() ?? "");
     const stored = this.getMeta("cred_hash");
     if (!cred || !stored) return errorResponse("not_found", "Unknown store", 404);
     if (!safeEqual(await sha256Hex(cred.secret), stored)) return errorResponse("unauthorized", "Invalid credential", 401);

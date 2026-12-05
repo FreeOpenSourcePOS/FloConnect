@@ -212,6 +212,9 @@ describe("Server URL rules", () => {
   it("accepts a bare https origin and normalises it", () => {
     expect(normalizeServerUrl("https://Connect.Flo.Best/")).toEqual({ ok: true, origin: "https://connect.flo.best", host: "connect.flo.best" });
     expect(normalizeServerUrl(" https://connect.example.com:8443 ")).toMatchObject({ ok: true, origin: "https://connect.example.com:8443" });
+    expect(normalizeServerUrl("https://123.cafe")).toEqual({ ok: true, origin: "https://123.cafe", host: "123.cafe" });
+    expect(normalizeServerUrl("https://42.de")).toEqual({ ok: true, origin: "https://42.de", host: "42.de" });
+    expect(normalizeServerUrl("https://0x1.cafe")).toEqual({ ok: true, origin: "https://0x1.cafe", host: "0x1.cafe" });
     expect(normalizeServerUrl(DEFAULT_SERVER_ORIGIN).ok).toBe(true);
   });
 
@@ -223,6 +226,8 @@ describe("Server URL rules", () => {
     expect(reason("https://10.0.0.1")).toBe("ip_literal");
     expect(reason("https://[::1]")).toBe("ip_literal");
     expect(reason("https://2130706433")).toBe("ip_literal");
+    expect(reason("https://0x7f.0.0.1")).toBe("ip_literal");
+    expect(reason("https://0x7f000001")).toBe("ip_literal");
     expect(reason("https://localhost")).toBe("localhost");
     expect(reason("https://printer.localhost")).toBe("localhost");
     expect(reason("https://intranet")).toBe("localhost");
@@ -230,6 +235,9 @@ describe("Server URL rules", () => {
     expect(reason("https://foo.localhost.")).toBe("invalid");
     expect(reason("https://intranet.")).toBe("invalid");
     expect(reason("https://connect.flo.best.")).toBe("invalid");
+    expect(reason("https://.intranet")).toBe("invalid");
+    expect(reason("https://foo..bar")).toBe("invalid");
+    expect(reason("https://..")).toBe("invalid");
     expect(reason("https://connect.flo.best/api")).toBe("not_bare_origin");
     expect(reason("https://connect.flo.best/?x=1")).toBe("not_bare_origin");
     expect(reason("https://connect.flo.best#x")).toBe("not_bare_origin");
