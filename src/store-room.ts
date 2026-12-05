@@ -228,6 +228,7 @@ export class StoreRoom extends DurableObject<Env> {
     this.setMeta("blocked", blocked ? "1" : "0");
     if (blocked) {
       for (const ws of this.ctx.getWebSockets()) this.drop(ws, CloseCode.Blocked, "blocked");
+      this.burnSession();
       this.endActiveAttempt();
       const a = this.getAttempt();
       if (a && a.state === "approved") {
@@ -593,7 +594,7 @@ export class StoreRoom extends DurableObject<Env> {
     if (stale.length > 0) sql.exec("DELETE FROM devices WHERE revoked_at IS NOT NULL AND revoked_at < ?", now - REVOKED_KEEP_MS);
   }
 
-  /** Whichever route completes (or the owner rejects) burns the code and the QR. */
+  /** Burns the active pairing session (both the QR and the D1 code lookup) on completion, rejection, replacement, or store block. */
   private burnSession(): void {
     const s = this.getSession();
     if (!s) return;
@@ -730,7 +731,7 @@ export class StoreRoom extends DurableObject<Env> {
   // ---- WebSocket upgrade ----
 
   override async fetch(request: Request): Promise<Response> {
-    const cred = parseCredential(request.headers.get("Authorization")?.replace(/^Bearer /, "") ?? "");
+    const cred = parseCredential(request.headers.get("Authorization")?.replace(/^Bearer /, "").trim() ?? "");
     const stored = this.getMeta("cred_hash");
     if (!cred || !stored) return errorResponse("not_found", "Unknown store", 404);
     if (!safeEqual(await sha256Hex(cred.secret), stored)) return errorResponse("unauthorized", "Invalid credential", 401);

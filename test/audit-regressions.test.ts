@@ -668,3 +668,208 @@ describe("audit regressions: security, blocking, socket lifecycle & hygiene (H5,
     expect(await doSql(pos6.storeId, "SELECT COUNT(*) AS n FROM attempt")).toEqual([{ n: 0 }]);
   });
 });
+
+describe("ecosystem audit regressions (Track C)", () => {
+  it("Worker fetch() returns JSON 500 with BASE_HEADERS and CORS headers on unexpected D1/DO errors", async () => {
+    const assertBaseHeaders = (res: Response) => {
+      expect(res.status).toBe(500);
+      expect(res.headers.get("Content-Type")).toBe("application/json");
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      expect(res.headers.get("Strict-Transport-Security")).toBe("max-age=31536000; includeSubDomains");
+      expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    };
+
+    const brokenDbEnv = {
+      ...env,
+      DB: {
+        prepare: () => {
+          throw new Error("D1 unavailable");
+        },
+      },
+    };
+    const apiD1Res = await worker.fetch(
+      new Request("https://connect.test/api/pairing/claim", {
+        method: "POST",
+        headers: {
+          ...JSON_CT,
+          Origin: "capacitor://localhost",
+          "X-Flo-Proto": "1",
+          "CF-Connecting-IP": freshIp(),
+        },
+        body: JSON.stringify({ code: "7K3M9Q2X", device_name: "Phone", platform: "ios", app_version: "1.0.0" }),
+      }),
+      brokenDbEnv as any,
+    );
+    assertBaseHeaders(apiD1Res);
+    expect(apiD1Res.headers.get("Access-Control-Allow-Origin")).toBe("capacitor://localhost");
+    expect(apiD1Res.headers.get("Access-Control-Expose-Headers")).toBe("Retry-After");
+    expect(apiD1Res.headers.get("Vary")).toBe("Origin");
+    expect(await apiD1Res.json()).toEqual({
+      error: { code: "internal", message: "Internal server error" },
+      message: "Internal server error",
+    });
+
+    const pos = await TestPos.start();
+    const { qr } = await pos.openPairing();
+    const paired = await new Phone().pairByQr(qr);
+    const brokenDoEnv = {
+      ...env,
+      STORE_ROOM: {
+        getByName: () => {
+          throw new Error("DO unavailable");
+        },
+      },
+    };
+
+    const apiDoRes = await worker.fetch(
+      new Request(`https://connect.test/api/stores/${paired.storeId}/summary`, {
+        headers: {
+          Origin: "https://localhost",
+          "X-Flo-Proto": "1",
+          Authorization: `Bearer ${paired.token}`,
+          "CF-Connecting-IP": freshIp(),
+        },
+      }),
+      brokenDoEnv as any,
+    );
+    assertBaseHeaders(apiDoRes);
+    expect(apiDoRes.headers.get("Access-Control-Allow-Origin")).toBe("https://localhost");
+    expect(apiDoRes.headers.get("Vary")).toBe("Origin");
+    expect(((await apiDoRes.json()) as any).error).toEqual({ code: "internal", message: "Internal server error" });
+
+    const apiEvilOriginRes = await worker.fetch(
+      new Request(`https://connect.test/api/stores/${paired.storeId}/summary`, {
+        headers: {
+          Origin: "https://evil.example",
+          "X-Flo-Proto": "1",
+          Authorization: `Bearer ${paired.token}`,
+          "CF-Connecting-IP": freshIp(),
+        },
+      }),
+      brokenDoEnv as any,
+    );
+    assertBaseHeaders(apiEvilOriginRes);
+    expect(apiEvilOriginRes.headers.get("Access-Control-Allow-Origin")).toBeNull();
+    expect(apiEvilOriginRes.headers.get("Vary")).toBe("Origin");
+
+    const enrollDoRes = await worker.fetch(
+      new Request("https://connect.test/v1/enroll", {
+        method: "POST",
+        headers: { ...JSON_CT, "CF-Connecting-IP": freshIp() },
+        body: JSON.stringify({ proto: 1, product: "flocafe", app_version: "1.2.3", name: "Test Cafe" }),
+      }),
+      brokenDoEnv as any,
+    );
+    assertBaseHeaders(enrollDoRes);
+    expect(enrollDoRes.headers.get("Access-Control-Allow-Origin")).toBeNull();
+    expect(((await enrollDoRes.json()) as any).error).toEqual({ code: "internal", message: "Internal server error" });
+
+    const connectDoRes = await worker.fetch(
+      new Request("https://connect.test/v1/pos/connect?proto=1", {
+        headers: {
+          Upgrade: "websocket",
+          Authorization: `Bearer ${pos.credential}`,
+          "CF-Connecting-IP": freshIp(),
+        },
+      }),
+      brokenDoEnv as any,
+    );
+    assertBaseHeaders(connectDoRes);
+    expect(((await connectDoRes.json()) as any).error).toEqual({ code: "internal", message: "Internal server error" });
+
+    const adminDoRes = await worker.fetch(
+      new Request("https://connect.test/v1/admin/block", {
+        method: "POST",
+        headers: {
+          ...JSON_CT,
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "CF-Connecting-IP": freshIp(),
+        },
+        body: JSON.stringify({ store_id: pos.storeId, blocked: true }),
+      }),
+      brokenDoEnv as any,
+    );
+    assertBaseHeaders(adminDoRes);
+    expect(((await adminDoRes.json()) as any).error).toEqual({ code: "internal", message: "Internal server error" });
+
+    pos.close();
+  });
+
+  it("StoreRoom.fetch() trims Bearer whitespace consistently with Worker so wrong secrets return 401 and hit AUTH_FAIL_LIMITER", async () => {
+    const e = await enroll();
+
+    // Valid credential with extra whitespace after "Bearer " still upgrades cleanly.
+    const okRes = await call("/v1/pos/connect?proto=1", {
+      headers: { Upgrade: "websocket", Authorization: `Bearer   ${e.credential}  ` },
+    });
+    expect(okRes.status).toBe(101);
+    okRes.webSocket!.accept();
+    okRes.webSocket!.close(1000);
+
+    // Wrong secret with extra whitespace must return 401 (not 404) and count toward AUTH_FAIL_LIMITER.
+    const wrong = `flo_cn_${e.store_id}_${"A".repeat(43)}`;
+    await inOneMinute(async () => {
+      const ip = freshIp();
+      const first = await call("/v1/pos/connect?proto=1", {
+        ip,
+        headers: { Upgrade: "websocket", Authorization: `Bearer   ${wrong}  ` },
+      });
+      expect(first.status).toBe(401);
+      expect(((await first.json()) as any).error.code).toBe("unauthorized");
+
+      let lastStatus = first.status;
+      for (let i = 0; i < 25; i++) {
+        const res = await call("/v1/pos/connect?proto=1", {
+          ip,
+          headers: { Upgrade: "websocket", Authorization: `Bearer   ${wrong}  ` },
+        });
+        lastStatus = res.status;
+        if (lastStatus === 429) break;
+      }
+      expect(lastStatus).toBe(429);
+    });
+  });
+
+  it("setBlocked(true) burns active pairing session in DO and D1 so unblocking cannot revive pre-block QR or code", async () => {
+    const pos = await TestPos.start();
+    const { code, qr } = await pos.openPairing();
+    const u = new URL(qr.replace("flo://", "https://x/"));
+    const qrSecret = u.searchParams.get("p")!;
+
+    expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM pairing")).toEqual([{ n: 1 }]);
+    expect((await env.DB.prepare("SELECT code_hash FROM pairing_codes WHERE store_id = ?1").bind(pos.storeId).all()).results).toHaveLength(1);
+
+    const blockRes = await call("/v1/admin/block", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}`, ...JSON_CT },
+      body: JSON.stringify({ store_id: pos.storeId, blocked: true }),
+    });
+    expect(blockRes.status).toBe(200);
+    await sleep(30); // let waitUntil D1 cleanup settle
+
+    expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM pairing")).toEqual([{ n: 0 }]);
+    expect((await env.DB.prepare("SELECT code_hash FROM pairing_codes WHERE store_id = ?1").bind(pos.storeId).all()).results).toHaveLength(0);
+
+    // Unblock immediately (well within 5-minute TTL) and reconnect POS.
+    const unblockRes = await call("/v1/admin/block", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}`, ...JSON_CT },
+      body: JSON.stringify({ store_id: pos.storeId, blocked: false }),
+    });
+    expect(unblockRes.status).toBe(200);
+    await sleep(450); // reconnect throttle
+    await pos.connect();
+
+    // Neither the pre-block QR nor the pre-block manual code can be redeemed after unblock.
+    const phone = new Phone();
+    const qrRes = await phone.post("/pairing/redeem", { store_id: pos.storeId, p: qrSecret, ...phone.ident() });
+    expect(qrRes.status).toBe(404);
+    expect(((await qrRes.json()) as any).error.code).toBe("pair_unavailable");
+
+    const codeRes = await phone.post("/pairing/claim", { code, ...phone.ident() });
+    expect(codeRes.status).toBe(404);
+    expect(((await codeRes.json()) as any).error.code).toBe("pair_unavailable");
+
+    pos.close();
+  });
+});

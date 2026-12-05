@@ -34,6 +34,7 @@ HTTP errors are `{ "error": { "code", "message", ["min_version"], ["final"] }, "
 | 426 | `pos_update_required` / `app_update_required` | protocol too old; carries `min_version` |
 | 429 | `rate_limited` | with `Retry-After` (seconds) |
 | 429 | `busy` | 4 report requests already in flight to the POS |
+| 500 | `internal` | unexpected server error or missing server configuration |
 | 502 | `bad_reply` / `reply_too_large` | the POS answered with something invalid, or over 1 MiB |
 | 503 | `store_offline` | no live POS socket |
 | 504 | `pos_timeout` | the POS did not answer in 15 s |
@@ -156,7 +157,7 @@ The phone unpairs itself → `200 { "revoked":1 }`. The POS gets `device.event r
 3. Phone checks `C`, computes `T` and the number, shows it. The owner compares on the POS and taps Approve **only if equal**.
 4. Approve: POS creates `K_dev`, `Z = ECDH(skb, pka)`, wraps (6.2), sends `pair.decision`, binds `K_dev` to `device_id`, drops `skb`. Only now the server creates the device row; `finish` delivers the bundle once. Reject: the server burns the code; `finish` gets `409`.
 
-Server limits: attempt deadline 120 s from `claim` (covers all steps); one active attempt per session; 3 attempts per code; Approve/Reject/QR redeem burn the session; a POS socket loss or a new `pair.open` ends an undecided attempt; an approved bundle not fetched by the deadline is discarded with its device row (and the POS receives `device.event revoked` so it drops `K_dev`). While an approved attempt waits for its phone, no new claim is accepted until it is collected, expires, is revoked, or the store is blocked (so its device row can never be orphaned).
+Server limits: attempt deadline 120 s from `claim` (covers all steps); one active attempt per session; 3 attempts per code; Approve, Reject, QR redeem, or blocking the store burns the session; a POS socket loss or a new `pair.open` ends an undecided attempt; an approved bundle not fetched by the deadline is discarded with its device row (and the POS receives `device.event revoked` so it drops `K_dev`). While an approved attempt waits for its phone, no new claim is accepted until it is collected, expires, is revoked, or the store is blocked (so its device row can never be orphaned).
 
 **POS-side limits (normative).** The server's limits do not protect against a malicious relay, because the relay *is* the server: it can send `pair.claim` and `pair.reveal` as often as it likes, work out the POS's number for each try (everything in `T` is public) and keep the try whose number equals the phone's. So the POS enforces these itself and must not rely on the server for any of them:
 
@@ -229,7 +230,7 @@ The POS receives `query` as a JSON object (strings; `limit` as a number) and has
 
 ## 8. Server URL and custom hosts
 
-The field takes a bare `https` origin only: no userinfo, path, query, fragment, IP literal, `localhost`, single-label or trailing-dot host (`shared/server-url.ts`; trailing-dot rejection is enforced in `shared/server-url.ts` and pending client rollout to FloCafe and RevFlo's copied validators). A QR's `h=` equal to the default host or the saved field proceeds; any other host needs an explicit confirmation before any request. A store's token and `K_dev` are saved with its origin and are only ever sent there; no redirects.
+The field takes a bare `https` origin only: no userinfo, path, query, fragment, IP literal, `localhost`, single-label, empty-label or trailing-dot host (`shared/server-url.ts`; trailing-dot, empty-label, and hex-TLD validator fixes are enforced in `shared/server-url.ts` and pending client rollout to FloCafe and RevFlo's copied validators). A QR's `h=` equal to the default host or the saved field proceeds; any other host needs an explicit confirmation before any request. A store's token and `K_dev` are saved with its origin and are only ever sent there; no redirects.
 
 ## 9. Versioning
 
