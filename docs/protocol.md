@@ -22,27 +22,29 @@ HTTP errors are `{ "error": { "code", "message", ["min_version"], ["final"] }, "
 | 401 | `unauthorized` | missing/invalid/unknown token (or POS credential) |
 | 401 | `device_revoked` | the token was valid but the POS or the phone revoked it. **Purge the token and `K_dev`.** |
 | 403 | `store_blocked` | operator blocked the store |
+| 403 | `bad_request` | browser `Origin` header on non-browser `/v1/*` POST routes |
 | 404 | `pair_unavailable` | uniform: unknown, expired, used, burned, busy or replaced code/QR/attempt |
 | 404 | `not_found` | unknown path or store |
-| 405 | `bad_request` | wrong method |
-| 408 | `pair_timeout` | `finish` only (section 5.3) |
+| 405 | `bad_request` | wrong method (with `Allow`) |
+| 408 | `pair_timeout` | `finish` only (section 4) |
 | 409 | `pair_rejected` | the owner rejected the phone |
 | 409 | `device_limit` | 10 active phones already |
 | 413 | `payload_too_large` | request body over 4 KiB |
+| 415 | `bad_request` | missing `Content-Type: application/json` on non-browser `/v1/*` POST routes |
 | 426 | `pos_update_required` / `app_update_required` | protocol too old; carries `min_version` |
 | 429 | `rate_limited` | with `Retry-After` (seconds) |
-| 429 | `busy` | 4 requests already in flight to the POS (report) |
+| 429 | `busy` | 4 report requests already in flight to the POS |
 | 502 | `bad_reply` / `reply_too_large` | the POS answered with something invalid, or over 1 MiB |
 | 503 | `store_offline` | no live POS socket |
 | 504 | `pos_timeout` | the POS did not answer in 15 s |
 
-A failed POS reply (`ok:false`) with no `error` object is treated as `bad_reply` (502). Any other `code` on a report is a POS error passed through in clear (status 400-599; a POS-sent 401 or 403 is turned into 502 so it cannot make the app purge its token).
+A failed POS reply (`ok:false`) with no `error` object is treated as `bad_reply` (502). Any other `code` on a report is a POS error passed through in clear (status 400-599; a POS-sent 401, 403 or 426 is turned into 502 and reserved relay codes such as `device_revoked`, `store_blocked`, `app_update_required`, `pos_update_required` or `unauthorized` become `bad_reply` so a POS cannot make the app purge its token or spoof an update/block).
 
-RevFlo today maps by HTTP status: 401 purge, 404 invalid code, 429 with `Retry-After`, 503/504/408 "offline or timeout", 409 "POS busy". Note `busy` is 429 here (design section 3), not 409.
+RevFlo parses both HTTP status and `error.code` (`device_revoked`, `store_offline`, `store_blocked`, `busy`, `pair_rejected`, `pair_timeout`, `device_limit`, `pos_update_required`, `app_update_required`). Note `busy` is 429 here (design section 3), not 409.
 
 ## 2. Enrolment (POS, HTTP)
 
-`POST /v1/enroll` `{ "proto":1, "product":"flocafe", "app_version":"1.2.3", "name":"Cafe" }` (body at most 4 KiB) → `201 { "store_id", "credential":"flo_cn_<store_id>_<43 b64u>" }`, shown once. Errors: 400, 426, `503 enrol_capped` (with `Retry-After`), 429.
+`POST /v1/enroll` with `Content-Type: application/json` (no browser `Origin` header) and body `{ "proto":1, "product":"flocafe", "app_version":"1.2.3", "name":"Cafe" }` (at most 4 KiB) → `201 { "store_id", "credential":"flo_cn_<store_id>_<43 b64u>" }`, shown once. Errors: 400, 403 (cross-origin), 413, 415, 426, `503 enrol_capped` (with `Retry-After`), 429.
 
 ## 3. POS WebSocket
 
@@ -60,7 +62,7 @@ Envelope: request `{ "v":1, "id":"<1-64 chars>", "type", "payload" }`; reply `{ 
 
 | `type` | payload | reply payload |
 | --- | --- | --- |
-| `hello` (first, required) | `{ proto, app, app_version, report_contract:[1], profile:{ name, currency, symbol, locale, timezone, business_day_start } }` | `{ server_time, min_proto }`. Old `proto`: error reply (426) then close `4426` |
+| `hello` (first, required) | `{ proto, app, app_version, report_contract:[1], profile:{ name, currency, symbol, locale, timezone, business_day_start } }` | `{ server_time, min_proto, devices:[...] }`. Old `proto`: error reply (426) then close `4426` |
 | `pair.open` | `{ wrapped_key, key_id, revoke_all?:bool }` | `{ code, qr, expires_at }` |
 | `pair.decision` | `{ attempt_id, approve:bool, wrapped_key?, key_id? }` | `{ ok:true }` |
 | `devices.list` | `{}` | `{ devices:[{ device_id, name, platform, key_id, created_at, last_used_day }] }` (active only) |
@@ -82,6 +84,8 @@ Errors in replies use the codes above (`bad_request`, `not_ready` before `hello`
 | `device.event` | `{ kind:"paired"\|"revoked", device:{ device_id, name, platform, key_id, created_at, last_used_day } }` | none needed |
 
 The POS reply timeout is 15 s. On `device.event paired` from the **QR** route the POS binds the pending `K_dev` with that `key_id` to `device.device_id`. On `revoked` it **deletes** that device's `K_dev`.
+
+**Reconnect reconciliation (normative).** `device.event` is fire-and-forget and is not delivered while the POS socket is offline or reconnecting. On every reconnect, once `hello` succeeds, POS clients MUST reconcile their local `K_dev` map against `hello.devices` (or fetch `devices.list` if talking to an older relay that omits it): bind any pending QR key whose `key_id` appears for a new `device_id`, and delete any local key whose `device_id` is no longer active (subject to a short grace period for an in-flight manual approval).
 
 ## 4. Phone HTTP API
 
@@ -121,6 +125,8 @@ Common fields: `device_name` 1-64 chars without control characters; `platform` 2
 
 The phone then derives `W` and unwraps (6.2); on any failure it calls `DELETE …/device` and discards everything.
 
+**Single-delivery semantics (`redeem` and `finish`).** Because the server never stores plaintext device tokens, `redeem` and `finish` burn the session/attempt as soon as the `200` bundle is minted. If the network drops after the server commits and before the phone receives the `200` response, a retry returns `404 pair_unavailable` and the phone remains unpaired while the store holds an unused device entry (`last_used_day: null`). The owner can pair again with a fresh code/QR and revoke the unused entry from the POS device list.
+
 ### `GET /api/stores/{store_id}/summary`
 
 → `{ "store":{ id, name, currency, currency_symbol, locale, timezone, business_day_start }, "connection":"relay_connected"|"store_offline", "generation":n }`. Never wakes the POS.
@@ -150,7 +156,7 @@ The phone unpairs itself → `200 { "revoked":1 }`. The POS gets `device.event r
 3. Phone checks `C`, computes `T` and the number, shows it. The owner compares on the POS and taps Approve **only if equal**.
 4. Approve: POS creates `K_dev`, `Z = ECDH(skb, pka)`, wraps (6.2), sends `pair.decision`, binds `K_dev` to `device_id`, drops `skb`. Only now the server creates the device row; `finish` delivers the bundle once. Reject: the server burns the code; `finish` gets `409`.
 
-Server limits: attempt deadline 120 s from `claim` (covers all steps); one active attempt per session; 3 attempts per code; Approve/Reject/QR redeem burn the session; a POS socket loss or a new `pair.open` ends an undecided attempt; an approved bundle not fetched by the deadline is discarded with its device row. While an approved attempt waits for its phone, no new claim is accepted (so its device row can never be orphaned).
+Server limits: attempt deadline 120 s from `claim` (covers all steps); one active attempt per session; 3 attempts per code; Approve/Reject/QR redeem burn the session; a POS socket loss or a new `pair.open` ends an undecided attempt; an approved bundle not fetched by the deadline is discarded with its device row (and the POS receives `device.event revoked` so it drops `K_dev`). While an approved attempt waits for its phone, no new claim is accepted until it is collected, expires, is revoked, or the store is blocked (so its device row can never be orphaned).
 
 **POS-side limits (normative).** The server's limits do not protect against a malicious relay, because the relay *is* the server: it can send `pair.claim` and `pair.reveal` as often as it likes, work out the POS's number for each try (everything in `T` is public) and keep the try whose number equals the phone's. So the POS enforces these itself and must not rely on the server for any of them:
 
@@ -223,7 +229,7 @@ The POS receives `query` as a JSON object (strings; `limit` as a number) and has
 
 ## 8. Server URL and custom hosts
 
-The field takes a bare `https` origin only: no userinfo, path, query, fragment, IP literal or `localhost` (`shared/server-url.ts`). A QR's `h=` equal to the default host or the saved field proceeds; any other host needs an explicit confirmation before any request. A store's token and `K_dev` are saved with its origin and are only ever sent there; no redirects.
+The field takes a bare `https` origin only: no userinfo, path, query, fragment, IP literal, `localhost`, single-label or trailing-dot host (`shared/server-url.ts`; trailing-dot rejection is enforced in `shared/server-url.ts` and pending client rollout to FloCafe and RevFlo's copied validators). A QR's `h=` equal to the default host or the saved field proceeds; any other host needs an explicit confirmation before any request. A store's token and `K_dev` are saved with its origin and are only ever sent there; no redirects.
 
 ## 9. Versioning
 
@@ -235,13 +241,15 @@ The field takes a bare `https` origin only: no userinfo, path, query, fragment, 
 | --- | --- |
 | Request body | 4 KiB (413) |
 | WebSocket frame, report reply | 1 MiB |
-| In flight to a POS | 4 (`429 busy`) |
+| Report requests in flight to a POS | 4 (`429 busy`; pairing steps are exempt) |
 | Reports | 30/min per device, 120/min per store |
 | Claims | 5/min per IP (Worker), 10/hour per store, 3 attempts per code |
 | Bad tokens | 20/min per IP, then 429 |
-| Unauthenticated calls into a store (POS connect, `redeem`, `reveal`, `finish`, `/stores/…`) | 120/min per IP, answered 429 at the Worker **before** the Durable Object |
+| Pre-DO calls into a store (POS connect; pairing `redeem`/`reveal`/`finish`; `/stores/…`) | 120/min per IP per traffic class (`pos`, `pair`, `api`), answered 429 at the Worker **before** the Durable Object |
 | POS socket | `hello` once; 60 requests/min; `pair.open` burst 3 then 1 per 10 s; over it: close `4429`, reconnect refused 60 s |
 | POS (its own, section 5.2) | one open session, one outstanding attempt, 3 attempts per code, 20 claims per day |
 | Body streaming | read as a stream and cut at 4 KiB (a chunked upload is not read past that) |
 | Devices | 10 active per store |
 | Code lifetime / attempt deadline / POS reply | 5 min / 120 s / 15 s |
+
+Per-IP Worker limiters normalize IPv6 addresses to `/64` (IPv4-mapped IPv6 uses its IPv4).

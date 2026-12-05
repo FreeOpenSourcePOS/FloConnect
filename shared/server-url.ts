@@ -6,8 +6,9 @@ export const DEFAULT_SERVER_ORIGIN = "https://connect.flo.best";
 export type ServerUrlResult = { ok: true; origin: string; host: string } | { ok: false; reason: "empty" | "invalid" | "not_https" | "userinfo" | "not_bare_origin" | "ip_literal" | "localhost" };
 
 /**
- * Accepts only a bare `https` origin: no userinfo, path, query or fragment, no IP literal
- * and no `localhost`. Returns the normalised origin (lower-case host, default port dropped).
+ * Accepts only a bare `https` origin: no userinfo, path, query or fragment, no IP literal,
+ * no `localhost`, and no single-label or trailing-dot host. Returns the normalised origin
+ * (lower-case host, default port dropped).
  */
 export function normalizeServerUrl(input: string): ServerUrlResult {
   const raw = input.trim();
@@ -22,6 +23,7 @@ export function normalizeServerUrl(input: string): ServerUrlResult {
   if (u.username || u.password) return { ok: false, reason: "userinfo" };
   if ((u.pathname !== "/" && u.pathname !== "") || u.search || u.hash || /[?#]/.test(raw)) return { ok: false, reason: "not_bare_origin" };
   const h = u.hostname.toLowerCase();
+  if (h.endsWith(".")) return { ok: false, reason: "invalid" };
   if (h.startsWith("[") || /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || /^[0-9a-fx.]+$/.test(h) && /^(0x[0-9a-f]+|\d+)(\.|$)/.test(h)) return { ok: false, reason: "ip_literal" };
   if (h === "localhost" || h.endsWith(".localhost") || !h.includes(".")) return { ok: false, reason: "localhost" };
   return { ok: true, origin: `https://${u.host.toLowerCase()}`, host: u.host.toLowerCase() };

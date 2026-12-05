@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_SERVER_ORIGIN, normalizeServerUrl, qrHostNeedsConfirm, sameOrigin } from "../shared/server-url.ts";
-import { call, doSql, freshIp, sleep } from "./helpers.ts";
+import { call, doSql, freshIp, inOneMinute, sleep } from "./helpers.ts";
 import { Phone, TestPos, type Paired } from "./ref/harness.ts";
 
 async function pairedPhone(pos: TestPos, phone = new Phone()): Promise<Paired> {
@@ -83,12 +83,14 @@ describe("device auth", () => {
   });
 
   it("answers 429 once an IP piles up bad tokens", async () => {
-    const ip = freshIp();
-    const phone = new Phone(ip);
-    const fake = `flo_dv_${"a".repeat(24)}_${"b".repeat(16)}_${"C".repeat(43)}`;
-    let last = 0;
-    for (let i = 0; i < 25; i++) last = (await phone.api(`/stores/${"a".repeat(24)}/summary`, {}, fake)).status;
-    expect(last).toBe(429);
+    await inOneMinute(async () => {
+      const ip = freshIp();
+      const phone = new Phone(ip);
+      const fake = `flo_dv_${"a".repeat(24)}_${"b".repeat(16)}_${"C".repeat(43)}`;
+      let last = 0;
+      for (let i = 0; i < 25; i++) last = (await phone.api(`/stores/${"a".repeat(24)}/summary`, {}, fake)).status;
+      expect(last).toBe(429);
+    });
   });
 
   it("the summary is profile plus connection, and never asks the POS", async () => {
@@ -195,7 +197,11 @@ describe("revocation", () => {
     const pos = await TestPos.start();
     const phone = new Phone();
     const p = await pairedPhone(pos, phone);
-    const res = await call("/v1/admin/block", { method: "POST", headers: { Authorization: "Bearer test-admin-token" }, body: JSON.stringify({ store_id: pos.storeId, blocked: true }) });
+    const res = await call("/v1/admin/block", {
+      method: "POST",
+      headers: { Authorization: "Bearer test-admin-token", "Content-Type": "application/json" },
+      body: JSON.stringify({ store_id: pos.storeId, blocked: true }),
+    });
     expect(res.status).toBe(200);
     expect((await phone.summary(p)).status).toBe(403);
     expect((await phone.report(p, Q)).res.status).toBe(403);
@@ -220,6 +226,10 @@ describe("Server URL rules", () => {
     expect(reason("https://localhost")).toBe("localhost");
     expect(reason("https://printer.localhost")).toBe("localhost");
     expect(reason("https://intranet")).toBe("localhost");
+    expect(reason("https://localhost.")).toBe("invalid");
+    expect(reason("https://foo.localhost.")).toBe("invalid");
+    expect(reason("https://intranet.")).toBe("invalid");
+    expect(reason("https://connect.flo.best.")).toBe("invalid");
     expect(reason("https://connect.flo.best/api")).toBe("not_bare_origin");
     expect(reason("https://connect.flo.best/?x=1")).toBe("not_bare_origin");
     expect(reason("https://connect.flo.best#x")).toBe("not_bare_origin");

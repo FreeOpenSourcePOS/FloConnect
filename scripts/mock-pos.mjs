@@ -20,6 +20,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import WebSocket from "ws";
+import { parseCredential } from "../shared/protocol.ts";
 import { RefPos } from "../test/ref/pos.ts";
 
 const args = process.argv.slice(2);
@@ -69,7 +70,12 @@ if (!credential) {
   credential = await enroll();
   save({ credential });
 }
-const storeId = credential.split("_")[2];
+const parsedCred = parseCredential(credential);
+if (!parsedCred) {
+  console.error("Invalid --credential format (expected flo_cn_<store_id>_<secret>)");
+  process.exit(1);
+}
+const storeId = parsedCred.storeId;
 const crypto2 = new RefPos(storeId, host, proto);
 for (const [deviceId, k] of Object.entries(loadSaved().keys ?? {})) {
   crypto2.keys.set(deviceId, { kDev: new Uint8Array(Buffer.from(k.kDev, "hex")), keyId: k.keyId });
@@ -89,10 +95,21 @@ const rpcs = new Map();
 function rpc(type, payload) {
   const id = `m${++seq}`;
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`no reply to ${type}`)), 20000);
-    rpcs.set(id, (r) => {
-      clearTimeout(t);
-      resolve(r);
+    const t = setTimeout(() => {
+      rpcs.delete(id);
+      reject(new Error(`no reply to ${type}`));
+    }, 20000);
+    rpcs.set(id, {
+      resolve: (r) => {
+        clearTimeout(t);
+        rpcs.delete(id);
+        resolve(r);
+      },
+      reject: (err) => {
+        clearTimeout(t);
+        rpcs.delete(id);
+        reject(err);
+      },
     });
     ws.send(JSON.stringify({ v: 1, id, type, payload }));
   });
@@ -144,10 +161,11 @@ async function onServerRequest(msg) {
           crypto2.bindQrDevice(p.device.device_id, p.device.key_id);
         } catch {
           // manual route: the key was bound at approve
+          crypto2.markDelivered(p.device.device_id);
         }
       } else crypto2.forget(p.device.device_id);
       persistKeys();
-      return reply(msg.id, { ok: true });
+      return;
     }
     case "report.get": {
       if (flag("no-reports")) return; // let it time out
@@ -191,6 +209,7 @@ async function command(line) {
       attemptId = "";
     } else if (cmd === "devices") {
       const r = await rpc("devices.list", {});
+      if (r.ok && Array.isArray(r.payload?.devices) && crypto2.reconcileDevices(r.payload.devices)) persistKeys();
       console.log(r.ok ? r.payload.devices : r.error);
     } else if (cmd === "revoke" || cmd === "revoke-all") {
       const r = await rpc("device.revoke", cmd === "revoke-all" ? { all: true } : { device_id: arg });
@@ -229,20 +248,20 @@ function connect() {
   ws.on("open", () => {
     console.log("connected");
     backoff = 2000;
-    ws.send(
-      JSON.stringify({
-        v: 1,
-        id: "hello-1",
-        type: "hello",
-        payload: {
-          proto,
-          app: "flocafe",
-          app_version: "0.0.0-mock",
-          report_contract: [1],
-          profile: { name: "Mock Cafe", currency: "USD", symbol: "$", locale: "en-US", timezone: "UTC", business_day_start: "04:00" },
-        },
-      }),
-    );
+    rpc("hello", {
+      proto,
+      app: "flocafe",
+      app_version: "0.0.0-mock",
+      report_contract: [1],
+      profile: { name: "Mock Cafe", currency: "USD", symbol: "$", locale: "en-US", timezone: "UTC", business_day_start: "04:00" },
+    })
+      .then((r) => {
+        if (r.ok && Array.isArray(r.payload?.devices) && crypto2.reconcileDevices(r.payload.devices)) {
+          persistKeys();
+        }
+        console.log("<-", JSON.stringify(r));
+      })
+      .catch((e) => console.log("hello failed:", e.message));
     if (!flag("silent")) pingTimer = setInterval(() => ws.send("ping"), pingMs);
   });
 
@@ -251,8 +270,8 @@ function connect() {
     if (text === "pong") return;
     const msg = JSON.parse(text);
     if (msg.type === "reply") {
-      const cb = rpcs.get(msg.re);
-      if (cb) return cb(msg);
+      const entry = rpcs.get(msg.re);
+      if (entry) return entry.resolve(msg);
       return console.log("<-", text);
     }
     onServerRequest(msg).catch((e) => {
@@ -264,6 +283,7 @@ function connect() {
   ws.on("close", (code, reason) => {
     clearInterval(pingTimer);
     console.log(`closed ${code} ${reason}`);
+    for (const entry of [...rpcs.values()]) entry.reject(new Error(`socket closed (${code})`));
     crypto2.onSocketLost(); // an undecided attempt is over; the code's counters stay
     attemptId = "";
     if (code === 4429) {

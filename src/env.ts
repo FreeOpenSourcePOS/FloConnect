@@ -4,7 +4,6 @@ import type { StoreRoom } from "./store-room.ts";
 export interface Env {
   STORE_ROOM: DurableObjectNamespace<StoreRoom>;
   DB: D1Database;
-  ASSETS: Fetcher;
   ENROLL_LIMITER: RateLimit;
   AUTH_FAIL_LIMITER: RateLimit;
   CLAIM_LIMITER: RateLimit;
@@ -34,6 +33,12 @@ export interface Env {
   PAIR_OPEN_REFILL_MS?: string;
   POS_BAN_MS?: string;
 }
+
+export const PRODUCT_NAMES: ReadonlyMap<string, string> = new Map([
+  ["flocafe", "FloCafe"],
+  ["floretail", "FloRetail"],
+  ["flosalon", "FloSalon"],
+]);
 
 export function intVar(value: string | undefined, fallback: number): number {
   const n = Number.parseInt(value ?? "", 10);

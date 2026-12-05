@@ -1,16 +1,59 @@
 import { LIMITS, PROTO, parseCredential, parseDeviceToken, type EnrollReply } from "../shared/protocol.ts";
 import { QUERY_KEYS, isB64uLen, isPubkeyB64u, normalizeCode } from "../shared/transcript.ts";
 import { mintStoreId, randomBase64Url, secretsMatch, sha256Hex, verifyStoreId } from "./crypto.ts";
-import { intVar, type Env } from "./env.ts";
-import { errorResponse, json, toResponse } from "./http.ts";
+import { intVar, PRODUCT_NAMES, type Env } from "./env.ts";
+import { BASE_HEADERS, errorResponse, json, toResponse } from "./http.ts";
 
 export { StoreRoom } from "./store-room.ts";
 
-const MAX_BODY_BYTES = 4096;
-const PRODUCTS = new Set(["flocafe", "floretail", "flosalon"]);
+/**
+ * Normalizes a client IP for per-IP rate-limit keys. IPv6 addresses are masked to `/64` so a single
+ * subnet cannot rotate host bits to bypass limits; IPv4-mapped IPv6 (`::ffff:a.b.c.d`) keeps its IPv4.
+ */
+export function normalizeIpKey(raw: string): string {
+  const s = raw.trim().toLowerCase().split("%")[0] ?? "";
+  if (!s) return "unknown";
+  if (!s.includes(":")) return s;
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (mapped) return mapped[1]!;
+  // Expand RFC 4291 compressed IPv6 (including trailing IPv4 notation) into 8 16-bit hextets.
+  const parts = s.split("::");
+  if (parts.length > 2) return s;
+  const expandSide = (side: string): string[] | null => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const out: string[] = [];
+    for (const tok of tokens) {
+      if (tok.includes(".")) {
+        const octets = tok.split(".").map((n) => Number(n));
+        if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+        out.push(((octets[0]! << 8) | octets[1]!).toString(16).padStart(4, "0"));
+        out.push(((octets[2]! << 8) | octets[3]!).toString(16).padStart(4, "0"));
+      } else if (/^[0-9a-f]{1,4}$/.test(tok)) {
+        out.push(tok.padStart(4, "0"));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+  const left = expandSide(parts[0]!);
+  const right = parts.length === 2 ? expandSide(parts[1]!) : [];
+  if (!left || !right) return s;
+  const fill = 8 - left.length - right.length;
+  if (parts.length === 2 ? fill < 1 : fill !== 0) return s;
+  const hextets = [...left, ...Array.from({ length: fill }, () => "0000"), ...right];
+  // ::ffff:0:0/96 written in pure hex (e.g. ::ffff:c000:0201) maps to IPv4.
+  if (hextets.slice(0, 5).every((h) => h === "0000") && hextets[5] === "ffff") {
+    const hi = Number.parseInt(hextets[6]!, 16);
+    const lo = Number.parseInt(hextets[7]!, 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return `${hextets[0]}:${hextets[1]}:${hextets[2]}:${hextets[3]}::/64`;
+}
 
 function clientIp(request: Request): string {
-  return request.headers.get("CF-Connecting-IP") ?? "unknown";
+  return normalizeIpKey(request.headers.get("CF-Connecting-IP") ?? "");
 }
 
 function bearer(request: Request): string | null {
@@ -25,9 +68,9 @@ async function authFailLimited(env: Env, request: Request): Promise<boolean> {
   return !success;
 }
 
-/** Per-IP brake that runs before any Durable Object is called for a request that is not yet authenticated. */
-async function preAuthLimited(env: Env, request: Request): Promise<boolean> {
-  const { success } = await env.PREAUTH_LIMITER.limit({ key: clientIp(request) });
+/** Per-IP brake before a Durable Object is called, scoped by traffic class so pairing floods cannot starve POS reconnects or reports. */
+async function preAuthLimited(env: Env, request: Request, scope: "pos" | "pair" | "api"): Promise<boolean> {
+  const { success } = await env.PREAUTH_LIMITER.limit({ key: `${scope}:${clientIp(request)}` });
   return !success;
 }
 
@@ -65,19 +108,24 @@ async function readCapped(request: Request, max: number): Promise<string | null>
   return new TextDecoder().decode(all);
 }
 
-async function readSmallJson(request: Request): Promise<Record<string, unknown> | null> {
-  const text = await readCapped(request, MAX_BODY_BYTES);
-  if (text === null) return null;
-  try {
-    const data: unknown = JSON.parse(text);
-    return typeof data === "object" && data !== null && !Array.isArray(data) ? (data as Record<string, unknown>) : null;
-  } catch {
-    return null;
+/**
+ * Non-browser POST routes (`/v1/enroll`, `/v1/admin/block`) reject browser `Origin` headers and
+ * require `Content-Type: application/json`, preventing `no-cors` simple-request CSRF from webpages.
+ */
+function requireJsonNonBrowser(request: Request): Response | null {
+  if (request.headers.has("Origin")) {
+    return errorResponse("bad_request", "Cross-origin requests are not allowed", 403);
   }
+  const ct = request.headers.get("Content-Type") ?? "";
+  if (!/^application\/json\b/i.test(ct.trim())) {
+    return errorResponse("bad_request", "Content-Type must be application/json", 415);
+  }
+  return null;
 }
 
-function updateRequired(env: Env): Response {
-  return errorResponse("pos_update_required", "Please update FloCafe", 426, {
+function updateRequired(env: Env, product?: string): Response {
+  const appName = (product && PRODUCT_NAMES.get(product)) || "FloCafe";
+  return errorResponse("pos_update_required", `Please update ${appName}`, 426, {
     min_version: env.MIN_POS_VERSION,
   });
 }
@@ -88,19 +136,21 @@ function utcDay(now: number): string {
 
 async function handleEnroll(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") return errorResponse("bad_request", "POST only", 405, {}, { Allow: "POST" });
+  const guard = requireJsonNonBrowser(request);
+  if (guard) return guard;
   const { success } = await env.ENROLL_LIMITER.limit({ key: clientIp(request) });
   if (!success) return tooMany();
 
-  const body = await readSmallJson(request);
-  if (!body) return errorResponse("bad_request", "Invalid body", 400);
+  const body = await readBody(request);
+  if (body instanceof Response) return body;
   const { proto, product, app_version: appVersion, name } = body;
   if (typeof proto !== "number" || !Number.isInteger(proto)) return errorResponse("bad_request", "Invalid proto", 400);
-  if (typeof product !== "string" || !PRODUCTS.has(product)) return errorResponse("bad_request", "Unknown product", 400);
+  if (typeof product !== "string" || !PRODUCT_NAMES.has(product)) return errorResponse("bad_request", "Unknown product", 400);
   if (typeof appVersion !== "string" || appVersion.length === 0 || appVersion.length > 32) {
     return errorResponse("bad_request", "Invalid app_version", 400);
   }
   if (typeof name !== "string" || name.length > 80) return errorResponse("bad_request", "Invalid name", 400);
-  if (proto < intVar(env.MIN_POS_PROTO, 1)) return updateRequired(env);
+  if (proto < intVar(env.MIN_POS_PROTO, 1)) return updateRequired(env, product);
 
   // Global daily cap, read from D1 so the owner can change it without a deploy.
   const now = Date.now();
@@ -128,10 +178,19 @@ async function handleEnroll(request: Request, env: Env): Promise<Response> {
 
   const storeId = await mintStoreId(env.STORE_ID_SECRET);
   const secret = randomBase64Url(32);
-  await env.STORE_ROOM.getByName(storeId).init(storeId, await sha256Hex(secret), product, now, name);
-  await env.DB.prepare("INSERT INTO stores (store_id, product, created_at, app_version) VALUES (?1, ?2, ?3, ?4)")
-    .bind(storeId, product, now, appVersion)
-    .run();
+  try {
+    await env.STORE_ROOM.getByName(storeId).init(storeId, await sha256Hex(secret), product, now, name);
+    await env.DB.prepare("INSERT INTO stores (store_id, product, created_at, app_version) VALUES (?1, ?2, ?3, ?4)")
+      .bind(storeId, product, now, appVersion)
+      .run();
+  } catch (e) {
+    // Refund the daily-cap slot on partial failure.
+    await env.DB.prepare("UPDATE enroll_counts SET n = MAX(0, n - 1) WHERE day = ?1")
+      .bind(day)
+      .run()
+      .catch(() => undefined);
+    throw e;
+  }
 
   const reply: EnrollReply = { store_id: storeId, credential: `flo_cn_${storeId}_${secret}` };
   return json(reply, 201);
@@ -155,7 +214,7 @@ async function handlePosConnect(request: Request, env: Env): Promise<Response> {
     return (await authFailLimited(env, request)) ? tooMany() : errorResponse("not_found", "Unknown store", 404);
   }
 
-  if (await preAuthLimited(env, request)) return tooMany();
+  if (await preAuthLimited(env, request, "pos")) return tooMany();
   const response = await env.STORE_ROOM.getByName(cred.storeId).fetch(request);
   if (response.status === 401 && (await authFailLimited(env, request))) return tooMany();
   return response;
@@ -164,13 +223,16 @@ async function handlePosConnect(request: Request, env: Env): Promise<Response> {
 async function handleAdminBlock(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") return errorResponse("bad_request", "POST only", 405, {}, { Allow: "POST" });
   if (!env.ADMIN_TOKEN) return errorResponse("not_found", "Not found", 404);
+  const guard = requireJsonNonBrowser(request);
+  if (guard) return guard;
   const token = bearer(request);
   if (!token || !(await secretsMatch(token, env.ADMIN_TOKEN))) {
     return (await authFailLimited(env, request)) ? tooMany() : errorResponse("unauthorized", "Unauthorized", 401);
   }
-  const body = await readSmallJson(request);
-  const storeId = body?.store_id;
-  const blocked = body?.blocked;
+  const body = await readBody(request);
+  if (body instanceof Response) return body;
+  const storeId = body.store_id;
+  const blocked = body.blocked;
   if (typeof storeId !== "string" || typeof blocked !== "boolean") return errorResponse("bad_request", "Invalid body", 400);
   if (!(await verifyStoreId(env.STORE_ID_SECRET, storeId))) return errorResponse("not_found", "Unknown store", 404);
   const known = await env.STORE_ROOM.getByName(storeId).setBlocked(blocked);
@@ -188,7 +250,12 @@ const CORS_HEADERS = "Authorization, Content-Type, X-Flo-Proto, X-Flo-Rid";
 function allowedOrigin(request: Request, env: Env): string | null {
   const origin = request.headers.get("Origin");
   if (!origin) return null;
-  return env.APP_ORIGINS.split(",").map((o) => o.trim()).includes(origin) ? origin : null;
+  return (env.APP_ORIGINS ?? "")
+    .split(",")
+    .map((o) => o.trim())
+    .includes(origin)
+    ? origin
+    : null;
 }
 
 /** Adds CORS headers for the app shells only. No wildcard, ever. */
@@ -205,10 +272,11 @@ function withCors(request: Request, env: Env, res: Response): Response {
 
 function preflight(request: Request, env: Env): Response {
   const origin = allowedOrigin(request, env);
-  if (!origin) return new Response(null, { status: 403, headers: { Vary: "Origin" } });
+  if (!origin) return new Response(null, { status: 403, headers: { ...BASE_HEADERS, Vary: "Origin" } });
   return new Response(null, {
     status: 204,
     headers: {
+      ...BASE_HEADERS,
       "Access-Control-Allow-Origin": origin,
       "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": CORS_HEADERS,
@@ -259,7 +327,7 @@ async function pairingRoute(name: string, request: Request, env: Env): Promise<R
       const d = deviceFields(b);
       if (!d || typeof b.store_id !== "string" || !isB64uLen(b.p, 16)) return bad();
       if (!(await verifyStoreId(env.STORE_ID_SECRET, b.store_id))) return uniform404();
-      if (await preAuthLimited(env, request)) return tooMany();
+      if (await preAuthLimited(env, request, "pair")) return tooMany();
       return toResponse(await env.STORE_ROOM.getByName(b.store_id).redeem({ p: b.p, ...d }));
     }
     case "claim": {
@@ -267,12 +335,13 @@ async function pairingRoute(name: string, request: Request, env: Env): Promise<R
       if (!d || typeof b.code !== "string") return bad();
       const code = normalizeCode(b.code);
       if (!code) return uniform404();
+      const codeHash = await sha256Hex(code);
       // The hash keeps codes out of D1 logs; a miss, an expired or a burned code all look the same.
       const row = await env.DB.prepare("SELECT store_id, expires_at FROM pairing_codes WHERE code_hash = ?1")
-        .bind(await sha256Hex(code))
+        .bind(codeHash)
         .first<{ store_id: string; expires_at: number }>();
       if (!row || row.expires_at <= Date.now()) return uniform404();
-      return toResponse(await env.STORE_ROOM.getByName(row.store_id).claim({ codeHash: await sha256Hex(code), ...d }));
+      return toResponse(await env.STORE_ROOM.getByName(row.store_id).claim({ codeHash, ...d }));
     }
     case "reveal":
     case "finish": {
@@ -280,12 +349,13 @@ async function pairingRoute(name: string, request: Request, env: Env): Promise<R
       if (typeof id !== "string" || !/^[0-9a-f]{40}$/.test(id) || !isB64uLen(b.attempt_secret, 32)) return bad();
       const storeId = id.slice(0, 24);
       if (!(await verifyStoreId(env.STORE_ID_SECRET, storeId))) return uniform404();
-      if (name === "reveal" && (!isPubkeyB64u(b.pka) || !isB64uLen(b.na, 16))) return bad();
-      if (await preAuthLimited(env, request)) return tooMany();
-      const stub = env.STORE_ROOM.getByName(storeId);
-      if (name === "finish") return toResponse(await stub.finish({ attemptId: id, attemptSecret: b.attempt_secret }));
+      if (name === "finish") {
+        if (await preAuthLimited(env, request, "pair")) return tooMany();
+        return toResponse(await env.STORE_ROOM.getByName(storeId).finish({ attemptId: id, attemptSecret: b.attempt_secret }));
+      }
       if (!isPubkeyB64u(b.pka) || !isB64uLen(b.na, 16)) return bad();
-      return toResponse(await stub.reveal({ attemptId: id, attemptSecret: b.attempt_secret, pka: b.pka, na: b.na }));
+      if (await preAuthLimited(env, request, "pair")) return tooMany();
+      return toResponse(await env.STORE_ROOM.getByName(storeId).reveal({ attemptId: id, attemptSecret: b.attempt_secret, pka: b.pka, na: b.na }));
     }
     default:
       return errorResponse("not_found", "Not found", 404);
@@ -317,31 +387,45 @@ function parseReportQuery(url: URL): Record<string, string | number> | null {
   return query.view === undefined ? null : query;
 }
 
+const STORE_ROUTE_ALLOW: ReadonlyMap<string, string> = new Map([
+  ["summary", "GET"],
+  ["device", "DELETE"],
+  ["live/report", "GET"],
+]);
+
 async function storesRoute(storeId: string, rest: string, request: Request, env: Env): Promise<Response> {
   const token = bearer(request) ?? "";
   const t = parseDeviceToken(token);
   const deny = async () => ((await authFailLimited(env, request)) ? tooMany() : errorResponse("unauthorized", "Invalid token", 401));
   // The path's store must be the token's store, and a forged id never reaches a Durable Object.
   if (!t || t.storeId !== storeId || !(await verifyStoreId(env.STORE_ID_SECRET, storeId))) return deny();
-  // A well-formed fake token for a real store must not reach its Durable Object without limit.
-  if (await preAuthLimited(env, request)) return tooMany();
-  const stub = env.STORE_ROOM.getByName(storeId);
 
-  let result: Response;
-  if (rest === "summary" && request.method === "GET") {
-    result = toResponse(await stub.summary(token));
-  } else if (rest === "device" && request.method === "DELETE") {
-    result = toResponse(await stub.unpair(token));
-  } else if (rest === "live/report" && request.method === "GET") {
+  const expectedMethod = STORE_ROUTE_ALLOW.get(rest);
+  if (!expectedMethod) return errorResponse("not_found", "Not found", 404);
+  if (request.method !== expectedMethod) {
+    return errorResponse("bad_request", "Method not allowed", 405, {}, { Allow: expectedMethod });
+  }
+
+  let reportArgs: { rid: string; query: Record<string, string | number> } | null = null;
+  if (rest === "live/report") {
     const url = new URL(request.url);
     const rid = request.headers.get("X-Flo-Rid");
     const query = parseReportQuery(url);
     if (!isB64uLen(rid, 16) || !query) return errorResponse("bad_request", "Invalid report request", 400);
-    result = toResponse(await stub.report(token, rid, query));
-  } else if (["summary", "device", "live/report"].includes(rest)) {
-    return errorResponse("bad_request", "Method not allowed", 405);
+    reportArgs = { rid, query };
+  }
+
+  // A well-formed fake token for a real store must not reach its Durable Object without limit.
+  if (await preAuthLimited(env, request, "api")) return tooMany();
+  const stub = env.STORE_ROOM.getByName(storeId);
+
+  let result: Response;
+  if (rest === "summary") {
+    result = toResponse(await stub.summary(token));
+  } else if (rest === "device") {
+    result = toResponse(await stub.unpair(token));
   } else {
-    return errorResponse("not_found", "Not found", 404);
+    result = toResponse(await stub.report(token, reportArgs!.rid, reportArgs!.query));
   }
   if ((result.status === 401 || result.status === 403) && (await authFailLimited(env, request))) return tooMany();
   return result;
@@ -365,13 +449,14 @@ async function handleApi(request: Request, env: Env, pathname: string): Promise<
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { pathname } = new URL(request.url);
+    if (pathname === "/healthz") return json({ ok: true, proto: PROTO });
     if (pathname.startsWith("/api/")) {
       if (request.method === "OPTIONS") return preflight(request, env);
+      if (!env.STORE_ID_SECRET) return withCors(request, env, errorResponse("internal", "Server misconfigured", 500));
       return withCors(request, env, await handleApi(request, env, pathname));
     }
+    if (!env.STORE_ID_SECRET) return errorResponse("internal", "Server misconfigured", 500);
     switch (pathname) {
-      case "/healthz":
-        return json({ ok: true, proto: PROTO });
       case "/v1/enroll":
         return handleEnroll(request, env);
       case "/v1/pos/connect":

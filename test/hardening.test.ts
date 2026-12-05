@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { parseFrame } from "../shared/protocol.ts";
 import { b64u, cat, lp, sha256, utf8 } from "../shared/transcript.ts";
-import { call, connectPos, doSql, enroll, expireAttempt, freshIp, HELLO, inDo, sleep } from "./helpers.ts";
+import { call, connectPos, doSql, enroll, expireAttempt, freshIp, HELLO, inDo, inOneMinute, sleep } from "./helpers.ts";
 import { Phone, TestPos } from "./ref/harness.ts";
 
 const ident = { device_name: "x", platform: "ios", app_version: "1" };
@@ -110,18 +110,6 @@ async function countDoCalls(storeId: string, methods: string[], run: () => Promi
 /** Runs `n` calls at once (the per-IP window is fixed, so the burst must be quick). */
 function burst<T>(n: number, fn: () => Promise<T>): Promise<T[]> {
   return Promise.all(Array.from({ length: n }, fn));
-}
-
-/** The Worker rate limit counts in fixed one-minute windows: redo a check that straddled a minute boundary. */
-async function inOneMinute(check: () => Promise<void>): Promise<void> {
-  for (let i = 0; ; i++) {
-    const start = Math.floor(Date.now() / 60_000);
-    try {
-      return await check();
-    } catch (e) {
-      if (i >= 2 || start === Math.floor(Date.now() / 60_000)) throw e;
-    }
-  }
 }
 
 describe("finding 3: per-IP limit before any Durable Object call", () => {
@@ -358,8 +346,13 @@ describe("finding 8: bodies are read as a stream and cut at 4 KiB", () => {
 
   it("the same for enrolment", async () => {
     const s = chunked(4000);
-    const res = await call("/v1/enroll", { method: "POST", body: s.body, duplex: "half" } as RequestInit);
-    expect(res.status).toBe(400);
+    const res = await call("/v1/enroll", {
+      method: "POST",
+      body: s.body,
+      duplex: "half",
+      headers: { "Content-Type": "application/json" },
+    } as RequestInit);
+    expect(res.status).toBe(413);
     expect(s.pulled()).toBeLessThan(100);
   });
 

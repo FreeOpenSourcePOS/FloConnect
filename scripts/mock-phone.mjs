@@ -11,7 +11,7 @@
 //
 // The paired store (token and key) is saved in .mock-phone.json (gitignored); the last pairing is used.
 import { readFileSync, writeFileSync } from "node:fs";
-import { fromHex, toHex } from "../shared/transcript.ts";
+import { fromHex, normalizeCode, toHex } from "../shared/transcript.ts";
 import { RefPhone, decryptReport, newRid, parseQr, unwrapQr } from "../test/ref/phone.ts";
 
 const args = process.argv.slice(2);
@@ -66,15 +66,22 @@ if (cmd === "pair-qr") {
   if (qr.h !== host) console.log(`Note: this QR is for host ${qr.h}; talking to ${host} as you asked.`);
   const r = await api("/pairing/redeem", { method: "POST", body: { store_id: qr.s, p: qr.p, ...ident } });
   if (r.status !== 200) fail("redeem", r);
-  const kDev = await unwrapQr(qr.s, qr.k, r.json.wrapped_key, r.json.key_id);
+  let kDev;
+  try {
+    kDev = await unwrapQr(qr.s, qr.k, r.json.wrapped_key, r.json.key_id);
+  } catch (e) {
+    await api(`/stores/${qr.s}/device`, { method: "DELETE", token: r.json.device_token }).catch(() => undefined);
+    fail("unwrap", { status: 0, text: e.message });
+  }
   const deviceId = r.json.device_token.split("_")[3];
   save({ storeId: qr.s, deviceId, token: r.json.device_token, keyId: r.json.key_id, kDev: toHex(kDev) });
   console.log(`paired with ${r.json.store.name || qr.s} as device ${deviceId} (generation ${r.json.generation})`);
 } else if (cmd === "pair-code") {
+  const code = normalizeCode(arg1 ?? "");
+  if (!code) fail("code", { status: 0, text: "expected an 8-character pairing code" });
   const claim = await api("/pairing/claim", { method: "POST", body: { code: arg1, ...ident } });
   if (claim.status !== 200) fail("claim", claim);
   const c = claim.json;
-  const code = arg1.toUpperCase().replace(/[\s-]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
   const phone = new RefPhone(host, name, platform);
   const { pka, na } = await phone.afterClaim(c.store.id, code, { attemptId: c.attempt_id, attemptSecret: c.attempt_secret, deviceId: c.device_id, commitHex: c.commit });
   const rv = await api("/pairing/reveal", { method: "POST", body: { attempt_id: c.attempt_id, attempt_secret: c.attempt_secret, pka, na } });
@@ -88,7 +95,13 @@ if (cmd === "pair-qr") {
     const f = await api("/pairing/finish", { method: "POST", body: { attempt_id: c.attempt_id, attempt_secret: c.attempt_secret } });
     if (f.status === 408 && !f.json?.error?.final) continue;
     if (f.status !== 200) fail("finish", f);
-    const kDev = await phone.unwrap(f.json.wrapped_key, f.json.key_id);
+    let kDev;
+    try {
+      kDev = await phone.unwrap(f.json.wrapped_key, f.json.key_id);
+    } catch (e) {
+      await api(`/stores/${c.store.id}/device`, { method: "DELETE", token: f.json.device_token }).catch(() => undefined);
+      fail("unwrap", { status: 0, text: e.message });
+    }
     save({ storeId: c.store.id, deviceId: c.device_id, token: f.json.device_token, keyId: f.json.key_id, kDev: toHex(kDev) });
     console.log(`paired with ${f.json.store.name || c.store.id} as device ${c.device_id} (generation ${f.json.generation})`);
     process.exit(0);

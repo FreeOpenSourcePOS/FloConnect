@@ -36,6 +36,7 @@ export async function secretsMatch(a: string, b: string): Promise<boolean> {
 }
 
 async function hmacHex(secret: string, message: string): Promise<string> {
+  if (!secret) throw new Error("STORE_ID_SECRET is not configured");
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return toHex(await crypto.subtle.sign("HMAC", key, enc.encode(message)));
 }

@@ -8,7 +8,6 @@ compatibility_date = "2026-08-01"
 # Static landing page. Only API paths run the Worker; page loads cost nothing.
 [assets]
 directory = "./public"
-binding = "ASSETS"
 run_worker_first = ["/healthz", "/v1/*", "/api/*"]
 
 [vars]
@@ -61,8 +60,8 @@ name = "CLAIM_LIMITER"
 namespace_id = "1003"
 simple = { limit = 5, period = 60 }
 
-# Coarse per-IP brake in front of every Durable Object call that is not yet authenticated
-# (POS connect, redeem, reveal, finish, phone store routes). Generous: one IP may be a shared NAT.
+# Coarse per-IP (IPv6 /64) brake before Durable Object calls, scoped separately for
+# POS connect, pairing (redeem/reveal/finish), and phone store routes. Generous for shared NATs.
 [[ratelimits]]
 name = "PREAUTH_LIMITER"
 namespace_id = "1004"

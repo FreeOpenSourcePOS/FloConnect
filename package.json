@@ -8,10 +8,12 @@
     "dev": "wrangler dev",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "mock-pos": "node scripts/mock-pos.mjs"
+    "mock-pos": "node scripts/mock-pos.mjs",
+    "mock-phone": "node scripts/mock-phone.mjs",
+    "gen-vectors": "node scripts/gen-vectors.mjs"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@cloudflare/vitest-plugin": "^1.10.3",
     "@cloudflare/workers-types": "^5.20261202.1",
     "@types/node": "^24.0.0",
     "typescript": "^7.0.2",
