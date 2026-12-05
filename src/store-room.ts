@@ -393,11 +393,12 @@ export class StoreRoom extends DurableObject<Env> {
     sql.exec("UPDATE pairing SET attempts = attempts + 1 WHERE id = 1");
 
     const r = await this.sendRequest("pair.claim", { attempt_id: attemptId, device_id: deviceId, device_name: a.deviceName, platform: a.platform });
-    if (this.isBlocked() || !this.attemptIs(attemptId, ["claimed"])) return unavailable(); // blocked, replaced or ended meanwhile
-    const commit = r.ok ? (r.payload as { commit?: unknown } | null)?.commit : undefined;
-    if (!r.ok || typeof commit !== "string" || !/^[0-9a-f]{64}$/.test(commit)) {
+    const checked = this.checkPairingReply(attemptId, "claimed", r);
+    if (!checked.ok) return checked.res;
+    const commit = (checked.payload as { commit?: unknown } | null)?.commit;
+    if (typeof commit !== "string" || !/^[0-9a-f]{64}$/.test(commit)) {
       this.endActiveAttempt();
-      return r.ok ? apiError("bad_reply", "The POS answer was not valid", 502) : this.transportError(r.error);
+      return apiError("bad_reply", "The POS answer was not valid", 502);
     }
     sql.exec("UPDATE attempt SET commit_hex = ? WHERE id = 1", commit);
     return {
@@ -417,16 +418,12 @@ export class StoreRoom extends DurableObject<Env> {
     this.ctx.storage.sql.exec("UPDATE attempt SET state = 'revealing' WHERE id = 1");
 
     const r = await this.sendRequest("pair.reveal", { attempt_id: a.attemptId, pka: a.pka, na: a.na });
-    const cur = this.getAttempt();
-    if (!cur || cur.attempt_id !== a.attemptId || cur.state !== "revealing") return unavailable();
-    if (this.isBlocked() || cur.deadline <= Date.now()) {
+    const checked = this.checkPairingReply(a.attemptId, "revealing", r);
+    if (!checked.ok) return checked.res;
+    const p = checked.payload as { pkb?: unknown; nb?: unknown } | null;
+    if (!p || !isPubkeyB64u(p.pkb) || !isB64uLen(p.nb, 16)) {
       this.endActiveAttempt();
-      return unavailable();
-    }
-    const p = r.ok ? (r.payload as { pkb?: unknown; nb?: unknown } | null) : null;
-    if (!r.ok || !p || !isPubkeyB64u(p.pkb) || !isB64uLen(p.nb, 16)) {
-      this.endActiveAttempt();
-      return r.ok ? apiError("bad_reply", "The POS answer was not valid", 502) : this.transportError(r.error);
+      return apiError("bad_reply", "The POS answer was not valid", 502);
     }
     this.ctx.storage.sql.exec("UPDATE attempt SET state = 'revealed' WHERE id = 1");
     return { status: 200, body: { pkb: p.pkb, nb: p.nb } };
@@ -473,6 +470,33 @@ export class StoreRoom extends DurableObject<Env> {
     const a = this.getAttempt();
     if (!a || a.attempt_id !== attemptId || (a.deadline <= Date.now() && ACTIVE_STATES.includes(a.state))) return null;
     return safeEqual(secretHash, a.secret_hash) ? a : null;
+  }
+
+  private checkPairingReply(
+    attemptId: string,
+    state: "claimed" | "revealing",
+    r: RequestResult,
+  ): { ok: true; payload: unknown } | { ok: false; res: ApiResult } {
+    const cur = this.getAttempt();
+    const same = cur !== null && cur.attempt_id === attemptId && cur.state === state;
+    if (this.isBlocked()) {
+      if (same) this.endActiveAttempt();
+      return { ok: false, res: unavailable() };
+    }
+    if (!r.ok && (r.error.code === "pos_timeout" || r.error.code === "store_offline") && (!cur || same)) {
+      if (same) this.endActiveAttempt();
+      return { ok: false, res: this.transportError(r.error) };
+    }
+    if (!cur || !same) return { ok: false, res: unavailable() };
+    if (cur.deadline <= Date.now()) {
+      this.endActiveAttempt();
+      return { ok: false, res: unavailable() };
+    }
+    if (!r.ok) {
+      this.endActiveAttempt();
+      return { ok: false, res: this.transportError(r.error) };
+    }
+    return { ok: true, payload: r.payload };
   }
 
   private transportError(e: ErrorBody): ApiResult {

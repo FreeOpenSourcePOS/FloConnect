@@ -555,4 +555,116 @@ describe("audit regressions: security, blocking, socket lifecycle & hygiene (H5,
     expect(pos.crypto.keys.has(m.claim.device_id)).toBe(false);
     pos.close();
   });
+
+  it("claim and reveal surface 504 pos_timeout and 503 store_offline on mid-flight POS timeout or disconnect, and 404 when blocked", async () => {
+    const revealPayload = { pka: "B" + "A".repeat(86), na: "A".repeat(22) };
+    const openRawPos = async () => {
+      const { store_id, credential } = await enroll();
+      const sock = await connectPos(credential);
+      expect((await sendHello(sock)).ok).toBe(true);
+      sock.send(
+        JSON.stringify({
+          v: 1,
+          id: "open1",
+          type: "pair.open",
+          payload: { wrapped_key: "A".repeat(80), key_id: "A".repeat(11) },
+        }),
+      );
+      const reply = JSON.parse(await sock.next());
+      expect(reply.ok).toBe(true);
+      return { storeId: store_id, sock, code: reply.payload.code as string };
+    };
+    const claimAndAccept = async (raw: { sock: Awaited<ReturnType<typeof connectPos>>; code: string }, phone: Phone) => {
+      const req = phone.post("/pairing/claim", { code: raw.code, ...phone.ident() });
+      const msg = JSON.parse(await raw.sock.next());
+      expect(msg.type).toBe("pair.claim");
+      raw.sock.send(JSON.stringify({ v: 1, type: "reply", re: msg.id, ok: true, payload: { commit: "0".repeat(64) } }));
+      const res = await req;
+      expect(res.status).toBe(200);
+      return (await res.json()) as { attempt_id: string; attempt_secret: string };
+    };
+
+    const pos1 = await openRawPos();
+    const p1 = new Phone();
+    const claimTimeoutReq = p1.post("/pairing/claim", { code: pos1.code, ...p1.ident() });
+    expect(JSON.parse(await pos1.sock.next()).type).toBe("pair.claim");
+    const claimTimeout = await claimTimeoutReq;
+    expect(claimTimeout.status).toBe(504);
+    expect(((await claimTimeout.json()) as any).error.code).toBe("pos_timeout");
+    expect((await pos1.sock.closed).code).toBe(4408);
+    expect(await doSql(pos1.storeId, "SELECT COUNT(*) AS n FROM attempt")).toEqual([{ n: 0 }]);
+    expect(await stubFor(pos1.storeId).connection()).toBe("store_offline");
+
+    const pos2 = await openRawPos();
+    const p2 = new Phone();
+    const c2 = await claimAndAccept(pos2, p2);
+    const revealTimeoutReq = p2.post("/pairing/reveal", { attempt_id: c2.attempt_id, attempt_secret: c2.attempt_secret, ...revealPayload });
+    expect(JSON.parse(await pos2.sock.next()).type).toBe("pair.reveal");
+    const revealTimeout = await revealTimeoutReq;
+    expect(revealTimeout.status).toBe(504);
+    expect(((await revealTimeout.json()) as any).error.code).toBe("pos_timeout");
+    expect((await pos2.sock.closed).code).toBe(4408);
+    expect(await doSql(pos2.storeId, "SELECT COUNT(*) AS n FROM attempt")).toEqual([{ n: 0 }]);
+    expect(await stubFor(pos2.storeId).connection()).toBe("store_offline");
+
+    const pos3 = await openRawPos();
+    const p3 = new Phone();
+    const claimDropReq = p3.post("/pairing/claim", { code: pos3.code, ...p3.ident() });
+    expect(JSON.parse(await pos3.sock.next()).type).toBe("pair.claim");
+    pos3.sock.ws.close(1000);
+    const claimDrop = await claimDropReq;
+    expect(claimDrop.status).toBe(503);
+    expect(((await claimDrop.json()) as any).error.code).toBe("store_offline");
+    expect(await doSql(pos3.storeId, "SELECT COUNT(*) AS n FROM attempt")).toEqual([{ n: 0 }]);
+
+    const pos4 = await openRawPos();
+    const p4 = new Phone();
+    const c4 = await claimAndAccept(pos4, p4);
+    const revealDropReq = p4.post("/pairing/reveal", { attempt_id: c4.attempt_id, attempt_secret: c4.attempt_secret, ...revealPayload });
+    expect(JSON.parse(await pos4.sock.next()).type).toBe("pair.reveal");
+    pos4.sock.ws.close(1000);
+    const revealDrop = await revealDropReq;
+    expect(revealDrop.status).toBe(503);
+    expect(((await revealDrop.json()) as any).error.code).toBe("store_offline");
+    expect(await doSql(pos4.storeId, "SELECT COUNT(*) AS n FROM attempt")).toEqual([{ n: 0 }]);
+
+    const pos5 = await openRawPos();
+    const p5 = new Phone();
+    const claimBlockedReq = p5.post("/pairing/claim", { code: pos5.code, ...p5.ident() });
+    expect(JSON.parse(await pos5.sock.next()).type).toBe("pair.claim");
+    expect(
+      (
+        await call("/v1/admin/block", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}`, ...JSON_CT },
+          body: JSON.stringify({ store_id: pos5.storeId, blocked: true }),
+        })
+      ).status,
+    ).toBe(200);
+    const claimBlocked = await claimBlockedReq;
+    expect(claimBlocked.status).toBe(404);
+    expect(((await claimBlocked.json()) as any).error.code).toBe("pair_unavailable");
+    expect((await pos5.sock.closed).code).toBe(4403);
+    expect(await doSql(pos5.storeId, "SELECT COUNT(*) AS n FROM attempt")).toEqual([{ n: 0 }]);
+
+    const pos6 = await openRawPos();
+    const p6 = new Phone();
+    const c6 = await claimAndAccept(pos6, p6);
+    const revealBlockedReq = p6.post("/pairing/reveal", { attempt_id: c6.attempt_id, attempt_secret: c6.attempt_secret, ...revealPayload });
+    expect(JSON.parse(await pos6.sock.next()).type).toBe("pair.reveal");
+    expect(
+      (
+        await call("/v1/admin/block", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}`, ...JSON_CT },
+          body: JSON.stringify({ store_id: pos6.storeId, blocked: true }),
+        })
+      ).status,
+    ).toBe(200);
+    const revealBlocked = await revealBlockedReq;
+    expect(revealBlocked.status).toBe(404);
+    expect(((await revealBlocked.json()) as any).error.code).toBe("pair_unavailable");
+    expect((await pos6.sock.closed).code).toBe(4403);
+    expect(await doSql(pos6.storeId, "SELECT COUNT(*) AS n FROM attempt")).toEqual([{ n: 0 }]);
+  });
 });
