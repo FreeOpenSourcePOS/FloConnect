@@ -26,7 +26,7 @@ HTTP errors are `{ "error": { "code", "message", ["min_version"], ["final"] }, "
 | 404 | `pair_unavailable` | uniform: unknown, expired, used, burned, busy or replaced code/QR/attempt |
 | 404 | `not_found` | unknown path or store |
 | 405 | `bad_request` | wrong method (with `Allow`) |
-| 408 | `pair_timeout` | `finish` only (section 5.3) |
+| 408 | `pair_timeout` | `finish` only (section 4) |
 | 409 | `pair_rejected` | the owner rejected the phone |
 | 409 | `device_limit` | 10 active phones already |
 | 413 | `payload_too_large` | request body over 4 KiB |
