@@ -594,7 +594,7 @@ export class StoreRoom extends DurableObject<Env> {
     if (stale.length > 0) sql.exec("DELETE FROM devices WHERE revoked_at IS NOT NULL AND revoked_at < ?", now - REVOKED_KEEP_MS);
   }
 
-  /** Whichever route completes (or the owner rejects) burns the code and the QR. */
+  /** Burns the active pairing session (both the QR and the D1 code lookup) on completion, rejection, replacement, or store block. */
   private burnSession(): void {
     const s = this.getSession();
     if (!s) return;
