@@ -203,6 +203,17 @@ describe("manual route (numeric comparison)", () => {
     const early = await pos.rpc("pair.decision", { attempt_id: c.attempt_id, approve: true, wrapped_key: "A".repeat(80), key_id: "A".repeat(11) });
     expect(early.ok).toBe(false);
     expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM devices")).toEqual([{ n: 0 }]);
+
+    // After reveal and past the attempt deadline, pair.decision must return 410 pair_expired and sweep the attempt.
+    const { code: code2 } = await pos.openPairing();
+    const m = await new Phone().startManual(code2);
+    await pos.waitSas();
+    await expireAttempt(pos.storeId);
+    const late = await pos.rpc("pair.decision", { attempt_id: m.claim.attempt_id, approve: true, wrapped_key: "A".repeat(80), key_id: "A".repeat(11) });
+    expect(late.ok).toBe(false);
+    expect(late.error).toMatchObject({ code: "pair_expired", status: 410 });
+    expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM devices")).toEqual([{ n: 0 }]);
+    expect(await doSql(pos.storeId, "SELECT COUNT(*) AS n FROM attempt")).toEqual([{ n: 0 }]);
     pos.close();
   });
 

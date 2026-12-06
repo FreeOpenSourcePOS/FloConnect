@@ -438,7 +438,9 @@ async function handleApi(request: Request, env: Env, pathname: string): Promise<
   if (proto < intVar(env.MIN_APP_PROTO, 1)) {
     return errorResponse("app_update_required", "Please update RevFlo", 426, { min_version: env.MIN_APP_VERSION });
   }
-  const parts = pathname.split("/").filter(Boolean); // ["api", ...]
+  // Reject non-canonical multi-slash or trailing-slash paths so `/api/pairing/*` WAF prefixes cannot be bypassed.
+  if (pathname.includes("//") || pathname.endsWith("/")) return errorResponse("not_found", "Not found", 404);
+  const parts = pathname.slice(1).split("/"); // ["api", ...]
   if (parts[1] === "pairing" && parts.length === 3) return pairingRoute(parts[2]!, request, env);
   if (parts[1] === "stores" && parts.length >= 4 && /^[0-9a-f]{24}$/.test(parts[2]!)) {
     return storesRoute(parts[2]!, parts.slice(3).join("/"), request, env);

@@ -53,7 +53,7 @@ RevFlo parses both HTTP status and `error.code` (`device_revoked`, `store_offlin
 
 Frames are text JSON, at most 1 MiB. Close codes: `4000` replaced, `4403` blocked, `4408` POS timeout (server dropped it), `4426` update required, `4429` too many requests. After `4403` or `4426` the POS must not reconnect for at least 1 hour; after `4429` not for 1 minute (the server answers 429 with `Retry-After` until then); otherwise reconnect with jittered backoff 2 s to 2 min.
 
-Per-socket request limits (counted in server memory; replies and the text `ping` do not count): `hello` **once per socket** (a reconnect is a new socket and sends its own `hello`); at most 60 requests per minute; `pair.open` at most 3 in a burst, then 1 per 10 s. Going over closes the socket with `4429`. Showing the QR again takes one `pair.open`, so ordinary use never comes near these.
+Per-socket request limits (counted in server memory; matched replies to in-flight server requests and the text `ping` do not count, while unsolicited or unmatched replies do): `hello` **once per socket** (a reconnect is a new socket and sends its own `hello`); at most 60 requests or unsolicited replies per minute; `pair.open` at most 3 in a burst, then 1 per 10 s. Going over closes the socket with `4429`. Showing the QR again takes one `pair.open`, so ordinary use never comes near these.
 
 Liveness: the POS sends the **text** `ping` every 30 s; the runtime answers `pong` by itself. No protocol-level pings. The store counts as online if a `hello` was accepted and the last pong is under 75 s old.
 
@@ -161,7 +161,7 @@ Server limits: attempt deadline 120 s from `claim` (covers all steps); one activ
 
 **POS-side limits (normative).** The server's limits do not protect against a malicious relay, because the relay *is* the server: it can send `pair.claim` and `pair.reveal` as often as it likes, work out the POS's number for each try (everything in `T` is public) and keep the try whose number equals the phone's. So the POS enforces these itself and must not rely on the server for any of them:
 
-1. **Open session only.** Accept `pair.claim` only while the session from this POS's own `pair.open` is live: its reply was received, `expires_at` has not passed, and the code has not been burned. Use the code this POS holds, never one supplied by the server. Otherwise reply with an error (for example `pair_unavailable`, 409) and show nothing.
+1. **Open session only.** Accept `pair.claim` only while the session from this POS's own `pair.open` is live: its reply was received, its local expiry has not passed (clamp server-supplied `expires_at` to at most 5 minutes from receipt and fail closed on non-finite or non-future values), and the code has not been burned. Use the code this POS holds, never one supplied by the server. Otherwise reply with an error (for example `pair_unavailable`, 409) and show nothing.
 2. **One outstanding attempt.** At most one attempt is open at a time (claimed, revealed or waiting for the owner). A new `pair.claim` while one is open is refused. **A prompt that is on screen is never replaced or dismissed by a later message.** An attempt ends on Approve, Reject, its own 120 s deadline (clocked by the POS from the `pair.claim` it received), a lost socket, or a new `pair.open`.
 3. **3 attempts per code, counted on the POS.** The count belongs to the code, not to the socket: a reconnect keeps it. A fourth `pair.claim` burns the code locally (the POS then needs a new `pair.open`). Approve and Reject burn it too.
 4. **Global per-day limit.** At most 20 accepted `pair.claim` in any 24 hours, over all codes. This bounds a relay that makes the owner open code after code (each failed attempt invites the owner to try again). Over the limit the POS refuses claims and may tell the owner to try tomorrow. Keep the timestamps (they are small) so a restart does not reset the limit.
@@ -247,7 +247,7 @@ The field takes a bare `https` origin only: no userinfo, path, query, fragment, 
 | Claims | 5/min per IP (Worker), 10/hour per store, 3 attempts per code |
 | Bad tokens | 20/min per IP, then 429 |
 | Pre-DO calls into a store (POS connect; pairing `redeem`/`reveal`/`finish`; `/stores/…`) | 120/min per IP per traffic class (`pos`, `pair`, `api`), answered 429 at the Worker **before** the Durable Object |
-| POS socket | `hello` once; 60 requests/min; `pair.open` burst 3 then 1 per 10 s; over it: close `4429`, reconnect refused 60 s |
+| POS socket | `hello` once; 60 requests or unsolicited replies/min (section 3); `pair.open` burst 3 then 1 per 10 s; over it: close `4429`, reconnect refused 60 s |
 | POS (its own, section 5.2) | one open session, one outstanding attempt, 3 attempts per code, 20 claims per day |
 | Body streaming | read as a stream and cut at 4 KiB (a chunked upload is not read past that) |
 | Devices | 10 active per store |

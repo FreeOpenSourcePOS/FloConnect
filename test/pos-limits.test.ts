@@ -31,6 +31,20 @@ describe("POS-side pairing limits", () => {
     await expect(pos.onClaim({ attemptId: aid(1), ...IDS })).rejects.toThrow(/no open pairing session/);
   });
 
+  it("clamps server-supplied expires_at to pairTtlMs and fails closed on non-finite values", async () => {
+    const { pos, clock } = posWithClock();
+    // Far-future expires_at from a malicious relay is clamped to LIMITS.pairTtlMs.
+    pos.sessionOpened("7K3M9Q2X", clock.t + 365 * 86_400_000);
+    clock.t += LIMITS.pairTtlMs + 1;
+    await expect(pos.onClaim({ attemptId: aid(0), ...IDS })).rejects.toThrow(/no open pairing session/);
+
+    // Missing / NaN / Infinity expires_at fails closed immediately.
+    for (const badExpiry of [undefined as unknown as number, Number.NaN, Number.POSITIVE_INFINITY, "never" as unknown as number]) {
+      pos.sessionOpened("7K3M9Q2X", badExpiry);
+      await expect(pos.onClaim({ attemptId: aid(1), ...IDS })).rejects.toThrow(/no open pairing session/);
+    }
+  });
+
   it("allows one outstanding attempt and never replaces a prompt that is on screen", async () => {
     const { pos, open } = posWithClock();
     open();

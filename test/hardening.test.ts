@@ -47,6 +47,26 @@ describe("finding 2: per-socket POS limits (memory only)", () => {
     pos.close();
   });
 
+  it("unsolicited reply frames count against the per-socket budget (before and after hello)", async () => {
+    // Before hello: flooding unsolicited reply frames triggers 4429 and reconnect ban.
+    const e1 = await enroll();
+    const s1 = await connectPos(e1.credential);
+    for (let i = 0; i < 80; i++) {
+      s1.send(JSON.stringify({ v: 1, type: "reply", re: `fake-pre-${i}`, ok: true, payload: null }));
+    }
+    expect((await s1.closed).code).toBe(4429);
+    expect(((await connectPos(e1.credential).catch((r: Response) => r)) as Response).status).toBe(429);
+
+    // After hello: flooding unmatched reply frames also triggers 4429 and reconnect ban.
+    const pos = await TestPos.start();
+    for (let i = 0; i < 80; i++) {
+      pos.sock.send(JSON.stringify({ v: 1, type: "reply", re: `fake-post-${i}`, ok: true, payload: null }));
+    }
+    expect((await pos.sock.closed).code).toBe(4429);
+    expect(((await connectPos(pos.credential).catch((r: Response) => r)) as Response).status).toBe(429);
+    pos.close();
+  });
+
   it("does not hurt legitimate use: hello after a reconnect, and the owner re-showing the QR", async () => {
     const pos = await TestPos.start();
     for (let i = 0; i < 5; i++) await pos.openPairing(); // owner taps "show QR" again and again
@@ -273,6 +293,33 @@ describe("finding 6: a failed POS reply without an error object", () => {
     const { res } = await phone.report(paired, { view: "sales" });
     expect(res.status).toBe(502);
     expect(((await res.json()) as any).error.code).toBe("bad_reply");
+    pos.close();
+  });
+
+  it("a report with a non-primitive error.message returns a clean fallback error, not 500", async () => {
+    const pos = await TestPos.start();
+    const { qr } = await pos.openPairing();
+    const phone = new Phone();
+    const paired = await phone.pairByQr(qr);
+
+    pos.override = (m) =>
+      m.type === "report.get"
+        ? { v: 1, type: "reply", re: m.id, ok: false, error: { code: "bad_query", status: 400, message: { toString: null } } }
+        : undefined;
+    const crash = await phone.report(paired, { view: "sales" });
+    expect(crash.res.status).toBe(400);
+    expect(await crash.res.json()).toEqual({
+      error: { code: "bad_query", message: "The POS reported an error" },
+      message: "The POS reported an error",
+    });
+
+    pos.override = (m) =>
+      m.type === "report.get"
+        ? { v: 1, type: "reply", re: m.id, ok: false, error: { code: "bad_query", status: 400, message: {} } }
+        : undefined;
+    const obj = await phone.report(paired, { view: "sales" });
+    expect(obj.res.status).toBe(400);
+    expect(((await obj.res.json()) as any).error.message).toBe("The POS reported an error");
     pos.close();
   });
 

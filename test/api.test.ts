@@ -55,6 +55,27 @@ describe("protocol gate and CORS", () => {
     expect((await phone.api("/pairing/claim", { method: "GET" })).status).toBe(405);
     expect((await phone.api("/nope")).status).toBe(404);
   });
+
+  it("rejects non-canonical multi-slash and trailing-slash /api/* paths with 404", async () => {
+    const pos = await TestPos.start();
+    const { code, qr } = await pos.openPairing();
+    const phone = new Phone();
+    const p = await phone.pairByQr(qr);
+    const claimBody = JSON.stringify({ code, ...phone.ident() });
+    const headers = { "X-Flo-Proto": "1", "Content-Type": "application/json" };
+
+    for (const path of ["/api//pairing/claim", "/api/pairing/claim/", "/api///pairing///redeem/"]) {
+      const res = await call(path, { method: "POST", ip: phone.ip, headers, body: claimBody });
+      expect(res.status, path).toBe(404);
+      expect(await codeOf(res), path).toBe("not_found");
+    }
+    for (const path of [`/api//stores/${p.storeId}/summary`, `/api/stores/${p.storeId}/summary/`, `/api/stores/${p.storeId}/live//report?view=sales`]) {
+      const res = await call(path, { method: "GET", ip: phone.ip, headers: { "X-Flo-Proto": "1", Authorization: `Bearer ${p.token}` } });
+      expect(res.status, path).toBe(404);
+      expect(await codeOf(res), path).toBe("not_found");
+    }
+    pos.close();
+  });
 });
 
 describe("device auth", () => {

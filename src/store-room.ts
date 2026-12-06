@@ -293,7 +293,8 @@ export class StoreRoom extends DurableObject<Env> {
       if (status === 401 || status === 403 || status === 426) status = 502;
       const rawCode = typeof e.code === "string" && /^[a-z_]{1,40}$/.test(e.code) ? e.code : "bad_reply";
       const code = (RESERVED_RELAY_ERRORS.has(rawCode) ? "bad_reply" : rawCode) as ErrorCode;
-      return apiError(code, String(e.message ?? "").slice(0, 200) || "The POS reported an error", status);
+      const msg = typeof e.message === "string" ? e.message.slice(0, 200) : "";
+      return apiError(code, msg || "The POS reported an error", status);
     }
     const p = r.payload as Partial<EncReport> | null;
     if (
@@ -784,11 +785,17 @@ export class StoreRoom extends DurableObject<Env> {
 
     const frame = parseFrame(message);
     if (!frame) return this.drop(ws, 1008, "bad frame");
-    if (frame.kind === "reply") return this.onReply(ws, frame.reply);
-
-    const req = frame.req;
     const state = ws.deserializeAttachment() as SocketState | null;
     if (!state || this.isSocketDead(ws)) return;
+    if (frame.kind === "reply") {
+      if (!state.hello) {
+        if (this.overBudget(ws, "reply")) return this.banStore(ws);
+        return;
+      }
+      return this.onReply(ws, frame.reply);
+    }
+
+    const req = frame.req;
     // `hello` is accepted once per socket (a reconnect is a new socket); the rest is a request budget.
     if ((req.type === "hello" && state.hello) || this.overBudget(ws, req.type)) return this.banStore(ws);
     if (req.type === "hello") {
@@ -806,7 +813,7 @@ export class StoreRoom extends DurableObject<Env> {
     if (!this.isSocketDead(ws)) this.safeSend(ws, JSON.stringify(reply));
   }
 
-  /** Counts one POS request. True when the socket is over its per-minute budget or its `pair.open` bucket is empty. */
+  /** Counts one POS request or unsolicited/unmatched reply. True when the socket is over its per-minute budget or its `pair.open` bucket is empty. */
   private overBudget(ws: WebSocket, type: string): boolean {
     const now = Date.now();
     const burst = intVar(this.env.PAIR_OPEN_BURST, LIMITS.pairOpenBurst);
@@ -950,12 +957,16 @@ export class StoreRoom extends DurableObject<Env> {
   }
 
   private async onPairDecision(id: string, p: Record<string, unknown>): Promise<Reply> {
+    if (typeof p.attempt_id !== "string" || typeof p.approve !== "boolean") return fail(id, "bad_request", "Invalid decision", 400);
+    const existing = this.getAttempt();
+    if (existing && existing.attempt_id === p.attempt_id && existing.state === "revealed" && existing.deadline <= Date.now()) {
+      this.sweep();
+      return fail(id, "pair_expired", "The pairing attempt expired", 410);
+    }
     this.sweep();
     const a = this.getAttempt();
-    if (typeof p.attempt_id !== "string" || typeof p.approve !== "boolean") return fail(id, "bad_request", "Invalid decision", 400);
     if (!a || a.attempt_id !== p.attempt_id) return fail(id, "pair_unavailable", "No such pairing attempt", 404);
     if (a.state !== "revealed") return fail(id, "bad_request", "Attempt is not ready for a decision", 409);
-    if (a.deadline <= Date.now()) return fail(id, "pair_expired", "The pairing attempt expired", 410);
     const sql = this.ctx.storage.sql;
     if (!p.approve) {
       sql.exec("UPDATE attempt SET state = 'rejected' WHERE id = 1");
@@ -1080,7 +1091,11 @@ export class StoreRoom extends DurableObject<Env> {
 
   private onReply(ws: WebSocket, reply: Reply): void {
     const entry = this.pending.get(reply.re);
-    if (!entry || entry.ws !== ws) return; // late or foreign reply
+    if (!entry || entry.ws !== ws) {
+      // Unsolicited or unmatched replies count against the per-socket budget so a POS cannot flood the DO.
+      if (this.overBudget(ws, "reply")) this.banStore(ws);
+      return;
+    }
     this.settle(reply.re, reply.ok ? { ok: true, payload: reply.payload } : { ok: false, error: reply.error });
   }
 

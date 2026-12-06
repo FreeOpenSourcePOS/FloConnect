@@ -162,7 +162,10 @@ export class RefPos {
   /** Call with the `pair.open` reply: this is the only thing that makes `pair.claim` acceptable. */
   sessionOpened(code: string, expiresAt: number): void {
     this.attempts.clear(); // a new session aborts any undecided attempt (the server does the same)
-    this.session = { code, expiresAt, claims: 0 };
+    const now = this.now();
+    const maxExpiry = now + LIMITS.pairTtlMs;
+    const clamped = typeof expiresAt === "number" && Number.isFinite(expiresAt) ? Math.min(expiresAt, maxExpiry) : 0;
+    this.session = clamped > now ? { code, expiresAt: clamped, claims: 0 } : null;
   }
 
   /** The socket dropped: an undecided attempt is over, but the code's counters and the daily log stay. */
@@ -184,7 +187,7 @@ export class RefPos {
   async onClaim(a: { attemptId: string; deviceId: string; deviceName: string; platform: string }): Promise<string> {
     const now = this.now();
     const s = this.session;
-    if (!s || s.expiresAt <= now) {
+    if (!s || !(s.expiresAt > now)) {
       this.session = null;
       throw new Error("no open pairing session");
     }
