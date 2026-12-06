@@ -813,7 +813,7 @@ export class StoreRoom extends DurableObject<Env> {
     if (!this.isSocketDead(ws)) this.safeSend(ws, JSON.stringify(reply));
   }
 
-  /** Counts one POS request. True when the socket is over its per-minute budget or its `pair.open` bucket is empty. */
+  /** Counts one POS request or unsolicited/unmatched reply. True when the socket is over its per-minute budget or its `pair.open` bucket is empty. */
   private overBudget(ws: WebSocket, type: string): boolean {
     const now = Date.now();
     const burst = intVar(this.env.PAIR_OPEN_BURST, LIMITS.pairOpenBurst);

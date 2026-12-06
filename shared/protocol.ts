@@ -84,7 +84,7 @@ export const LIMITS = {
   maxInFlight: 4,
   maxBodyBytes: 4096,
   posReplyTimeoutMs: 15_000,
-  /** Per POS socket: requests (not replies) per minute, and the `pair.open` bucket (burst, then one per refill). */
+  /** Per POS socket: requests and unsolicited/unmatched replies (matched replies do not count) per minute, and the `pair.open` bucket (burst, then one per refill). */
   posRequestsPerMin: 60,
   pairOpenBurst: 3,
   pairOpenRefillMs: 10_000,
